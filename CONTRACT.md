@@ -501,3 +501,20 @@ id，因为 URL 稳定）每天都会被重新推一次，投票自然跟着复�
 
 实测（2026-11-19 的 25 条）：修复前 DeepMind / 爱范儿等大批条目正文为空；修复后 **22/25 条抓到正文**
 （2599–2600 字），只有 3 条抓不到——2 条是 Google News 的聚合跳转链接，1 条是 OpenAI News（反爬）。
+
+## 23. 探索位不占每日名额（0.15.3）
+
+用户要求：探索位当作「每天新闻之外的额外内容」，不该挤掉正常的保留项。
+
+改动：
+
+- `exploreCount = round(maxItems * exploreRatio)`，不再用 `maxItems - exploreCount` 去给常规项留位；
+  常规项按 `selectTopItems(kept, maxItems)` 留满，探索位**追加**在后面。
+- `digest.totals` 拆成三块，恒等式回到成立状态：`kept + explored + dropped === fetched`。
+  - `kept`：常规保留项（≤ maxItems）
+  - `explored`：探索位（额外）
+  - `dropped`：其余
+- 阅读界面统计条在 `explored > 0` 时多显示一格「探索」，与「保留」分开，避免让人以为总数超了。
+- `errors` 文案改成「今天额外留了 N 个探索位（不占用每日 25 条）」。
+
+注意：`maxItems=1` 且 `exploreRatio=0.5` 时 `round(0.5)=1`，仍会有 1 条探索位——这是「额外」语义的必然结果。

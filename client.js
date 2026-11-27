@@ -956,9 +956,12 @@ function StatsBar(props) {
   const items = d.items || []
   const dropped = d.dropped || []
   const num = (v, fb) => (typeof v === 'number' ? v : fb)
+  const explored = num(t.explored, items.filter((x) => x && x.explore).length)
   const cells = [
     { label: '候选', value: num(t.fetched, items.length + dropped.length) },
-    { label: '保留', value: num(t.kept, items.length), cls: 'is-accent' },
+    { label: '保留', value: num(t.kept, items.filter((x) => x && !x.explore).length), cls: 'is-accent' },
+    // 探索位是额外送的，不占「保留」名额，所以单独一格
+    ...(explored > 0 ? [{ label: '探索', value: explored }] : []),
     { label: '滤掉', value: num(t.dropped, dropped.length), cls: 'is-muted' },
     { label: '已总结', value: num(t.summarized, items.filter(x => x && x.summary).length) }
   ]

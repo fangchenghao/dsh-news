@@ -74,7 +74,7 @@ test('桌面聊天分步筛选和总结，共享 Harness 的偏好、归档读�
   const summaries = evidence.map(({ id }, i) => ({ id, summary: '摘要：已核对原始材料 ' + i }));
   await writeJSON(next.summaries, summaries.reverse());
   const archived = await env.cmd('finish', next.selection);
-  assert.deepEqual(archived, { status: 'ready', date: day, totals: { fetched: 2, kept: 2, dropped: 0, summarized: 2 } });
+  assert.deepEqual(archived, { status: 'ready', date: day, totals: { fetched: 2, kept: 2, explored: 0, dropped: 0, summarized: 2 } });
   const digest = await env.runtime().readDigest(day);
   assert.ok(digest.items.every((item) => item.summary === summaries.find((s) => s.id === item.id).summary.slice(3)));
   assert.match(await env.cmd('read', day), /已核对原始材料/);
@@ -90,7 +90,7 @@ test('桌面聊天分步筛选和总结，共享 Harness 的偏好、归档读�
   assert.equal(await env.cmd('read', 'yesterday'), digest.markdown);
   const empty = await env.cmd('prepare');
   assert.equal(empty.status, 'ready');
-  assert.deepEqual(empty.totals, { fetched: 0, kept: 0, dropped: 0, summarized: 0 });
+  assert.deepEqual(empty.totals, { fetched: 0, kept: 0, explored: 0, dropped: 0, summarized: 0 });
   assert.equal((await env.runtime().readDigest(empty.date)).filterMode, 'no-candidates');
 });
 
@@ -232,7 +232,7 @@ test('跨天去重覆盖两个入口当天分别保留的稿件', async (t) => {
   });
   env.setDate(new Date(2026, 10, 20, 9));
   const empty = await env.cmd('prepare');
-  assert.deepEqual(empty.totals, { fetched: 0, kept: 0, dropped: 0, summarized: 0 });
+  assert.deepEqual(empty.totals, { fetched: 0, kept: 0, explored: 0, dropped: 0, summarized: 0 });
 });
 
 test('桌面 CLI 通过符号链接调用时与直接调用返回相同结果', async (t) => {

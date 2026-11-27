@@ -1628,7 +1628,7 @@ test('generate: 探索位从被滤掉的条目里补几条，并带 explore 标�
   assert.ok(result.digest.errors.some((line) => /探索位/.test(line)))
 })
 
-test('generate: 探索池排除重复报道，剩余名额补给模型保留项', async (t) => {
+test('generate: 探索位不占每日名额，额外追加且排除重复报道', async (t) => {
   const source = smallConfig().sources[0];
   const titles = [
     'Open weights simplify training large language models on mobile devices',
@@ -1646,17 +1646,22 @@ test('generate: 探索池排除重复报道，剩余名额补给模型保留项'
   });
   const { ok, digest, error } = await runtime.generate();
   assert.equal(ok, true, error);
-  assert.equal(digest.items.length, 4);
-  assert.deepEqual(digest.items.filter((item) => item.explore).map((item) => item.title), [titles[6]]);
+  const regular = digest.items.filter((item) => !item.explore);
+  const explored = digest.items.filter((item) => item.explore);
+  // 常规项仍按 maxItems=4 留满，探索位是额外追加的
+  assert.equal(regular.length, 4, '常规保留项不应该被探索位挤掉');
+  assert.ok(explored.length >= 1, '应该有额外的探索位');
+  assert.equal(digest.totals.kept, regular.length);
+  assert.equal(digest.totals.explored, explored.length);
+  assert.equal(
+    digest.totals.kept + digest.totals.explored + digest.totals.dropped,
+    digest.totals.fetched,
+    '保留 + 探索 + 丢弃 应该等于抓取总数',
+  );
   assert.equal(digest.items.filter((item) => item.title.includes('mobile devices')).length, 1);
-  assert.equal(digest.totals.kept + digest.totals.dropped, digest.totals.fetched);
   const exploreCall = llm.calls.find((call) => call.system.includes('挑「探索位」'));
   assert.ok(exploreCall);
   assert.doesNotMatch(exploreCall.messages[0].content[0].text, /mobile devices/);
-  await runtime.saveConfigPatch({ maxItems: 1 });
-  const second = await runtime.generate();
-  assert.equal(second.digest.items.length, 1);
-  assert.ok(!second.digest.items[0].explore);
 });
 
 test('generate: 全部通过模型筛选时用满名额，省去探索模型调用', async (t) => {

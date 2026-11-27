@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.15.2';
+export const CODE_VERSION = '0.15.3';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -3739,18 +3739,18 @@ export function createRuntime(options = {}) {
     // 否则品味越学越窄，最后只剩同一类东西。
     const maxItems = Number.isInteger(config.maxItems) && config.maxItems > 0 ? config.maxItems : 25;
     const ratio = Number.isFinite(config.exploreRatio) ? Math.min(0.5, Math.max(0, config.exploreRatio)) : 0.2;
-    const exploreCount = Math.min(Math.round(maxItems * ratio), kept.length ? maxItems - 1 : maxItems);
-    // 只从模型明确丢弃的条目里探索。按实际选出数留位，剩余名额交还给常规保留项。
+    // 探索位不算在每日 maxItems 里：它是额外送的，常规项该留满就留满。
+    const exploreCount = Math.max(0, Math.round(maxItems * ratio));
     const explorePicked = await pickExplorationItems(
       dropped, exploreCount, kept, `${date}|${config.interests.slice(0, 40)}`, route, errors,
     );
     if (explorePicked.length) {
       const exploreIds = new Set(explorePicked.map((item) => item.id));
       dropped = dropped.filter((item) => !exploreIds.has(item.id));
-      errors.push(`今天留了 ${explorePicked.length} 个探索位，覆盖你平时较少阅读的主题`);
+      errors.push(`今天额外留了 ${explorePicked.length} 个探索位（不占用每日 ${maxItems} 条），覆盖你平时较少阅读的主题`);
     }
     dropped = dropped.concat(collapsed.dropped);
-    const selection = selectTopItems(kept, maxItems - explorePicked.length);
+    const selection = selectTopItems(kept, maxItems);
     for (const item of selection.truncated) {
       dropped.push({
         ...item,
@@ -3786,7 +3786,8 @@ export function createRuntime(options = {}) {
       sources: sourceReports,
       totals: {
         fetched: candidates.length,
-        kept: items.length,
+        kept: items.filter((item) => !item.explore).length,
+        explored: items.filter((item) => item.explore).length,
         dropped: dropped.length,
         summarized: items.filter((item) => item.summary).length,
       },
