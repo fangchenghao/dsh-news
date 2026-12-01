@@ -1628,6 +1628,51 @@ test('generate: 探索位从被滤掉的条目里补几条，并带 explore 标�
   assert.ok(result.digest.errors.some((line) => /探索位/.test(line)))
 })
 
+test('generate: 兜底模式（模型筛选失败）仍然有额外探索位', async (t) => {
+  const source = smallConfig().sources[0];
+  const titles = [
+    'Open weights simplify training large language models on phones',
+    '同态加密加速隐私推理的工程实践',
+    '摄像头视觉基准迎来大版本更新',
+    '量子纠错实验取得阶段性进展',
+    '编译器 IR 重构带来的性能提升',
+  ];
+  const llm = makeLlm({ filter: () => { throw new Error('模型筛选超时'); } });
+  const execCurl = makeCurl({ [source.url]: rssWithItems(titles.map((title, i) => ({ title, url: `https://a.example/${i}` }))) });
+  const { runtime } = await makeRuntime(t, {
+    services: { llm }, execCurl,
+    config: smallConfig({ sources: [source], maxItems: 3, exploreRatio: 0.34 }),
+  });
+  const { ok, digest, error } = await runtime.generate();
+  assert.equal(ok, true, error);
+  assert.equal(digest.filterMode, 'fallback');
+  assert.equal(digest.items.filter((item) => !item.explore).length, 3, '常规项仍然留满 maxItems');
+  assert.ok(digest.items.filter((item) => item.explore).length >= 1, '兜底模式也要有探索位');
+  assert.ok(digest.totals.explored >= 1);
+  assert.equal(
+    digest.totals.kept + digest.totals.explored + digest.totals.dropped,
+    digest.totals.fetched,
+  );
+});
+
+test('generate: 候选超过 40 条时筛选自动分批，单批失败不影响整体', async (t) => {
+  const source = smallConfig().sources[0];
+  const llm = makeLlm({ filter: (prompt) => {
+    if (prompt.includes('AI 芯片')) throw new Error('这一批超时');
+    return filterJson(prompt, (i) => i <= 2);
+  } });
+  const execCurl = makeCurl({ [source.url]: makeFeed(60) });
+  const { runtime } = await makeRuntime(t, {
+    services: { llm }, execCurl,
+    config: smallConfig({ sources: [source], maxCandidates: 60, maxItems: 10, exploreRatio: 0 }),
+  });
+  const { ok, digest, error } = await runtime.generate();
+  assert.equal(ok, true, error);
+  const filterCalls = llm.calls.filter((call) => call.system.includes('AI 新闻简报的编辑'));
+  assert.ok(filterCalls.length >= 2, '60 条候选应该被拆成两批');
+  assert.ok(digest.filterMode === 'llm', '部分批次成功时不应整体退化为兜底');
+});
+
 test('generate: 探索位不占每日名额，额外追加且排除重复报道', async (t) => {
   const source = smallConfig().sources[0];
   const titles = [
@@ -1922,7 +1967,7 @@ test('generate: 模型不响应取消时筛选仍能超时结束并释放生成�
   try {
     const work = runtime.generate();
     const signal = await started.promise;
-    t.mock.timers.tick(120_001);
+    t.mock.timers.tick(200_001);   // 超过筛选超时（现为 180s）
     const result = await work;
     assert.equal(signal.aborted, true);
     assert.equal(result.digest.filterMode, 'fallback');

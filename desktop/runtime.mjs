@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.15.3';
+export const CODE_VERSION = '0.15.4';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -96,8 +96,8 @@ const ARTICLE_TIMEOUT_MS = 12_000;
 /** 喂给摘要的正文上限（字符）。 */
 const ARTICLE_MAX_CHARS = 2_600;
 const ARXIV_ABSTRACT_MAX_CHARS = 1_600;
-const FILTER_TIMEOUT_MS = 120_000;
-const SUMMARY_TIMEOUT_MS = 70_000;
+const FILTER_TIMEOUT_MS = 180_000;
+const SUMMARY_TIMEOUT_MS = 110_000;
 const GENERATION_BUDGET_MS = 9 * 60 * 1000;
 const RETRY_DELAY_MS = 500;
 const MAX_BODY_BYTES = 256 * 1024;
@@ -3090,6 +3090,36 @@ export function createRuntime(options = {}) {
       }
     };
 
+    // 一次性喂 80 条很容易超时（推理模型 120 秒都跑不完）；按 40 条一批并行，
+    // 单批失败只影响那一批，不会让整天退化成兜底模式。
+    const BATCH_SIZE = 40;
+    const splitInto = (list) => {
+      if (list.length <= BATCH_SIZE) return [list];
+      const out = [];
+      for (let i = 0; i < list.length; i += BATCH_SIZE) out.push(list.slice(i, i + BATCH_SIZE));
+      return out;
+    };
+    const firstBatches = splitInto(candidates);
+    if (firstBatches.length > 1) {
+      const outcomes = await Promise.allSettled(firstBatches.map(runOnce));
+      const parsed = { results: [], duplicates: 0, unknownKeep: 0 };
+      let failed = 0;
+      for (const [i, outcome] of outcomes.entries()) {
+        if (outcome.status === 'rejected') {
+          failed += 1;
+          errors.push(`第 ${i + 1}/${firstBatches.length} 批筛选失败：${messageOf(outcome.reason)}，该批按保留处理`);
+          parsed.results.push(...Array(firstBatches[i].length).fill(null));
+        } else {
+          parsed.results.push(...outcome.value.results);
+          parsed.duplicates += outcome.value.duplicates;
+          parsed.unknownKeep += outcome.value.unknownKeep;
+        }
+      }
+      if (failed === firstBatches.length) throw new Error(`全部 ${failed} 批模型筛选都失败了`);
+      if (failed > 0) errors.push(`有 ${failed} 批候选没筛成，这些条目按保留处理`);
+      return parsed;
+    }
+
     try {
       return await runOnce(candidates);
     } catch (error) {
@@ -3565,8 +3595,12 @@ export function createRuntime(options = {}) {
           try {
             return await ask(item, body);
           } catch (error) {
-            if (!(error instanceof ModelOutputError) || !/maxTokens/.test(error.message)) throw error;
+            const message = messageOf(error);
+            const retriable = (error instanceof ModelOutputError && /maxTokens/.test(message))
+              || /超时|timeout|aborted/i.test(message);
+            if (!retriable) throw error;
             if (clock().getTime() >= deadline) return null;
+            // 紧凑重试：只给少量素材、要求写短，通常能在剩余预算内完成
             return ask(item, body, true);
           }
         });
@@ -3702,7 +3736,7 @@ export function createRuntime(options = {}) {
     return { date: localDateString(start), candidates: prepared.items, sourceReports, errors };
   }
 
-  async function selectReviewedItems({ date, candidates, errors }, config, judgement, route = null) {
+  async function selectReviewedItems({ date, candidates, errors }, config, judgement, route = null, options = {}) {
     let kept;
     let dropped = [];
     if (judgement === null) {
@@ -3735,25 +3769,16 @@ export function createRuntime(options = {}) {
       errors.push(`自动合并了 ${collapsed.dropped.length} 条重复事件（同一件事被多个源报道）`);
     }
 
-    // 探索配额：每天故意留几个位置给「按当前口味会被滤掉」的条目，
-    // 否则品味越学越窄，最后只剩同一类东西。
+    dropped = dropped.concat(collapsed.dropped);
     const maxItems = Number.isInteger(config.maxItems) && config.maxItems > 0 ? config.maxItems : 25;
     const ratio = Number.isFinite(config.exploreRatio) ? Math.min(0.5, Math.max(0, config.exploreRatio)) : 0.2;
     // 探索位不算在每日 maxItems 里：它是额外送的，常规项该留满就留满。
     const exploreCount = Math.max(0, Math.round(maxItems * ratio));
-    const explorePicked = await pickExplorationItems(
-      dropped, exploreCount, kept, `${date}|${config.interests.slice(0, 40)}`, route, errors,
-    );
-    if (explorePicked.length) {
-      const exploreIds = new Set(explorePicked.map((item) => item.id));
-      dropped = dropped.filter((item) => !exploreIds.has(item.id));
-      errors.push(`今天额外留了 ${explorePicked.length} 个探索位（不占用每日 ${maxItems} 条），覆盖你平时较少阅读的主题`);
-    }
-    dropped = dropped.concat(collapsed.dropped);
     const selection = selectTopItems(kept, maxItems);
     for (const item of selection.truncated) {
       dropped.push({
         ...item,
+        viaCap: true,
         reason: `超出每日保留上限（maxItems=${config.maxItems}）`,
       });
     }
@@ -3761,6 +3786,27 @@ export function createRuntime(options = {}) {
       errors.push(
         `保留项超过每日上限 maxItems=${config.maxItems}，多出的 ${selection.truncated.length} 条已放进「已滤掉」列表`,
       );
+    }
+
+    // 探索配额放在选完之后：这样兜底模式（dropped 为空）也能从「超出上限」的条目里挑，
+    // 不会因为模型筛选失败就整天没有探索位。
+    const selectedIds = new Set(selection.items.map((item) => item.id));
+    const usable = dropped.filter((entry) => entry && entry.id && entry.url && !selectedIds.has(entry.id));
+    // 探索位要的是「按你的口味本来不会出现」的条目，所以优先用模型主动丢弃的；
+    // 只有在兜底模式（没有丢弃项）时才退而用「被每日上限截断」的条目，否则整天没有探索位。
+    const modelDropped = usable.filter((entry) => !entry.viaCap);
+    // 只有兜底模式（模型根本没筛）才拿「超限」条目充数；
+    // 模型正常筛过、只是把名额用满时，不该把被上限截掉的条目包装成探索位。
+    const explorePool = modelDropped.length ? modelDropped : (options.fallback ? usable : []);
+    // 第三个参数是「已经展示的条目」：探索位必须和它们不同，
+    // 不能拿全部 kept 去比，否则从 truncated 里挑出来的会被自己判定成重复。
+    const explorePicked = await pickExplorationItems(
+      explorePool, exploreCount, selection.items, `${date}|${config.interests.slice(0, 40)}`, route, errors,
+    );
+    if (explorePicked.length) {
+      const exploreIds = new Set(explorePicked.map((item) => item.id));
+      dropped = dropped.filter((item) => !exploreIds.has(item.id));
+      errors.push(`今天额外留了 ${explorePicked.length} 个探索位（不占用每日 ${maxItems} 条），覆盖你平时较少阅读的主题`);
     }
 
     const items = sortForDisplay(selection.items)
@@ -3825,7 +3871,9 @@ export function createRuntime(options = {}) {
       }
     }
 
-    const selected = await selectReviewedItems(batch, config, judgement, route);
+    const selected = await selectReviewedItems(batch, config, judgement, route, {
+      fallback: filterMode === 'fallback',
+    });
     await summarizeItems(selected.items, config, route, errors, deadline, batch.date);
     return assembleDigest(batch, selected, filterMode);
   }
