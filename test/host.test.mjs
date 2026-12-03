@@ -1702,6 +1702,30 @@ test('generate: 某批被截断时对半拆开重试，而不是接受半截结�
   assert.ok(result.digest.items.length > 0);
 });
 
+test('generate: 小批次返回非 JSON 时继续拆分，拆到最小仍失败才按保留处理', async (t) => {
+  const counts = [];
+  const llm = makeLlm({
+    filter: (prompt) => {
+      const n = Number(/共 (\d+) 条/.exec(prompt)?.[1] ?? 0);
+      counts.push(n);
+      // 大于 2 条就回散文，逼它一路拆到 1 条
+      if (n > 2) return '我不是 JSON，我是散文。';
+      return filterJson(prompt, () => false);
+    },
+  });
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, {
+    services: { llm }, config: smallConfig({ sources: [source], maxItems: 5 }),
+    execCurl: makeCurl({ [source.url]: makeFeed(6) }),
+  });
+  const result = await runtime.generate();
+  assert.equal(result.ok, true, result.error);
+  assert.ok(counts.includes(1), '应该一路拆到单条');
+  // 单条时能给出判断（keep=false），所以这 6 条都该被滤掉
+  assert.equal(result.digest.items.length, 0);
+  assert.ok(result.digest.errors.some((line) => /拆成/.test(line)));
+});
+
 test('generate: 某批返回无法解析时该批按保留处理，其他批的正常判断照常使用', async (t) => {
   let calls = 0;
   const llm = makeLlm({

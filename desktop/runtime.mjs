@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.16.1';
+export const CODE_VERSION = '0.16.2';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -3199,7 +3199,10 @@ export function createRuntime(options = {}) {
       try {
         return await runOnce(list);
       } catch (error) {
-        const retriable = error instanceof ModelOutputError && /maxTokens/.test(messageOf(error));
+        const message = messageOf(error);
+        // 截断、输出里没有 JSON、空文本——都是「这一批没给出可用判断」，靠拆小重试解决
+        const retriable = error instanceof ModelOutputError
+          && /maxTokens|找不到 JSON|无法解析|空文本/.test(message);
         if (!retriable || list.length <= 1 || depth >= 3) throw error;
         const middle = Math.ceil(list.length / 2);
         const halves = [list.slice(0, middle), list.slice(middle)];
@@ -3216,6 +3219,8 @@ export function createRuntime(options = {}) {
             parsed.unknownKeep += outcome.value.unknownKeep;
           }
         }
+        // 拆到最小仍然全军覆没：说明模型这次完全没给判断，交给上层降级为兜底
+        if (parsed.results.every((result) => result === null)) throw error;
         return parsed;
       }
     };
@@ -3604,7 +3609,9 @@ export function createRuntime(options = {}) {
     });
     if (!route) return heuristic();
     try {
-      const want = Math.min(count, gated.length);
+      // 只需要挑 N 条，没必要把整池都塞进去——池子越小，推理越短，越不容易截断
+      const poolLimit = Math.max(count * 3, 8);
+      const a = gated.slice(0, poolLimit);
       const askExplore = async (list) => {
         const built = buildExplorePrompt(list, Math.min(count, list.length));
         const { text } = await callModelEx({
@@ -3612,7 +3619,7 @@ export function createRuntime(options = {}) {
           system: built.system,
           prompt: built.prompt,
           effort: batchEffort(await loadConfig()),
-          maxTokens: 1_600,
+          maxTokens: 2_400,
           temperature: 0.5,
           timeoutMs: 90_000,
           label: '探索位挑选',
@@ -3621,12 +3628,12 @@ export function createRuntime(options = {}) {
       };
       let picked;
       try {
-        picked = await askExplore(gated);
+        picked = await askExplore(a);
       } catch (error) {
-        // 截断就重试：缩小候选池（不是接受半截输出），让模型在同样的预算内做得完
-        if (!/maxTokens|截断/.test(messageOf(error)) || gated.length <= count) throw error;
-        errors.push(`探索位挑选被截断，缩小候选池后重试：${messageOf(error)}`);
-        picked = await askExplore(gated.slice(0, Math.max(count * 3, 8)));
+        // 仍被截断：再把候选池压到只剩 count 条（不是接受半截输出）
+        if (!/maxTokens|截断/.test(messageOf(error)) || a.length <= count) throw error;
+        errors.push(`探索位挑选被截断，候选池压到 ${count} 条后重试：${messageOf(error)}`);
+        picked = await askExplore(a.slice(0, Math.max(count, 1)));
       }
       if (picked === null) throw new Error('模型没有返回有效的探索编号');
       return picked.map(({ item, topic }) => ({
