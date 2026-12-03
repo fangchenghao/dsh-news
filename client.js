@@ -109,7 +109,7 @@ window.__ModuleLoader__.load({
       candidatesHint: '每天送进模型筛选的候选数',
       itemsLabel: '保留上限',
       fastEffortLabel: '批量调用推理档',
-      fastEffortHint: '筛选/摘要/探索用的推理档。低档快很多，也更容易在时间预算内跑完。',
+      fastEffortHint: '筛选/摘要/探索用的推理档。default = 用你在对话框里选的那一档；低档快很多，更容易在预算内跑完。',
       maxAgeLabel: '时效窗口（天）',
       maxAgeHint: '发布超过这么多天的条目不进简报；0 = 不限制。默认 3。',
       repeatLabel: '重复窗口（天）',
@@ -2001,12 +2001,25 @@ function SourceRow(props) {
                 value: draft.fastEffort || 'low',
                 onChange: (e) => patch({ fastEffort: e.target.value }),
               },
-                h('option', { value: 'default' }, 'default（跟随宿主）'),
+                h('option', { value: 'default' }, 'default（跟随当前会话的思考档）'),
                 h('option', { value: 'minimal' }, 'minimal'),
                 h('option', { value: 'low' }, 'low（推荐）'),
                 h('option', { value: 'medium' }, 'medium'),
                 h('option', { value: 'high' }, 'high'),
               ),
+            ),
+            h(Field, { label: '生成总预算（分钟）', hint: '抓取 + 筛选 + 摘要合计允许多久，默认 20。到点还没写完的条目不生成摘要。' },
+              h('input', {
+                className: 'rssnews_set_input',
+                type: 'number',
+                min: 1,
+                max: 120,
+                value: draft.budgetMinutes == null ? 20 : draft.budgetMinutes,
+                onChange: (e) => {
+                  const raw = e.target.value
+                  patch({ budgetMinutes: raw === '' ? undefined : Number(raw) })
+                },
+              }),
             ),
             h(Field, { label: T.maxAgeLabel, hint: T.maxAgeHint },
               h('input', {

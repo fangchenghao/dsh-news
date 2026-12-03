@@ -1065,6 +1065,20 @@ test('feedback → state → reset：投票进入 state，复原后回到零', a
   assert.equal(after.json.taste.profile.text, '');
 });
 
+test('配置：budgetMinutes 与 fastEffort 的校验与默认值', () => {
+  const base = news.defaultConfig();
+  assert.equal(base.fastEffort, 'low');
+  assert.equal(base.budgetMinutes, 20);
+  assert.equal(news.applyConfigPatch(base, { budgetMinutes: 45 }).budgetMinutes, 45);
+  assert.throws(() => news.applyConfigPatch(base, { budgetMinutes: 0 }), /budgetMinutes/);
+  assert.throws(() => news.applyConfigPatch(base, { budgetMinutes: 999 }), /budgetMinutes/);
+  assert.equal(news.applyConfigPatch(base, { fastEffort: 'medium' }).fastEffort, 'medium');
+  assert.throws(() => news.applyConfigPatch(base, { fastEffort: 'turbo' }), /fastEffort/);
+  const coerced = news.coerceConfig({ budgetMinutes: 200, fastEffort: 'DEFAULT' });
+  assert.equal(coerced.budgetMinutes, 120, '超出范围被夹到上限');
+  assert.equal(coerced.fastEffort, 'default', '大小写归一');
+});
+
 test('collapseDuplicates: 聚合源与原始源同一件事只留一条', () => {
   const items = [
     { title: '特努斯施压 Siri 掌门人，苹果 AI 不能再等了 - 爱范儿', source: 'Google News · AI 关键词', sourceId: 'google-news-ai', summary: '聚合源的一句话。', excerpt: '' },

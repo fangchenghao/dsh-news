@@ -573,3 +573,20 @@ id，因为 URL 稳定）每天都会被重新推一次，投票自然跟着复�
 `fastEffort` 可在设置页选：`default / minimal / low / medium / high`。若 provider 不接受显式档位
 （`resolveCallConfig` 会在发起 I/O 前拒绝），`callModel` 捕获 `effort|reasoning|unsupported` 类错误后
 **自动退回宿主默认并记住**，不会因为一个不支持的参数让整轮生成失败。
+
+## 26. 「跟随宿主」的真实含义 + 预算可调（0.15.6）
+
+用户质疑：`default（跟随宿主）` 到底跟谁？其实**之前是假的**——`normalizeModelSelection()` 只取
+`provider`/`model`，把 `reasoningEffort` 丢掉了；所以 `fastEffort: 'default'` 等于「不传档位」，
+实际由 provider adapter 的默认值决定，**不是**你在对话框里选的那一档。
+
+现在：
+
+1. `normalizeModelSelection()` 保留 `reasoningEffort`（`reasoningEffort` / `reasoning_effort` / `effort` 三个键都认），
+   `resolveModelRoute()` 因此能带出当前会话的档位；
+2. `batchEffort(config)` 返回 `'follow'` 表示 default，`callModel` 解析成 `route.reasoningEffort`；
+   route 上没有才交给 adapter 默认；
+3. 设置页文案改成 `default（跟随当前会话的思考档）`，不再含糊。
+
+**生成总预算可调**：`budgetMinutes`（1–120，默认 20），替换原 `GENERATION_BUDGET_MS` 常量，
+设置页有输入框。两处 deadline（Harness 生成 / 桌面素材准备）都读它。

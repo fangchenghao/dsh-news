@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.15.5';
+export const CODE_VERSION = '0.15.6';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -98,7 +98,7 @@ const ARTICLE_MAX_CHARS = 2_600;
 const ARXIV_ABSTRACT_MAX_CHARS = 1_600;
 const FILTER_TIMEOUT_MS = 180_000;
 const SUMMARY_TIMEOUT_MS = 110_000;
-const GENERATION_BUDGET_MS = 20 * 60 * 1000;
+const GENERATION_BUDGET_DEFAULT_MIN = 20;
 const RETRY_DELAY_MS = 500;
 const MAX_BODY_BYTES = 256 * 1024;
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -1260,7 +1260,8 @@ export function normalizeModelSelection(value) {
   const provider = firstNonEmptyString(value.provider, value.providerId, value.provider_id, value.providerID);
   const model = firstNonEmptyString(value.model, value.modelId, value.model_id, value.modelID, value.modelName);
   if (!provider || !model) return undefined;
-  return { provider, model };
+  const effort = firstNonEmptyString(value.reasoningEffort, value.reasoning_effort, value.effort);
+  return effort ? { provider, model, reasoningEffort: effort } : { provider, model };
 }
 
 /**
@@ -2320,6 +2321,8 @@ export function defaultConfig() {
     maxItems: 25,
     // 批量调用（筛选/摘要/探索）用的推理档：低档快很多，且这些任务不需要深思考
     fastEffort: 'low',
+    // 一次生成总共允许多少分钟（抓取 + 筛选 + 摘要），默认 20
+    budgetMinutes: 20,
     // 超过这个天数的一律不进候选（0 = 不限制）；防止 2025 年的老帖混进今天的简报
     maxAgeDays: 3,
     // 最近几天已经推过的条目不再重复推（0 = 不限制）
@@ -2379,6 +2382,7 @@ export function coerceConfig(raw) {
   if (typeof raw.fastEffort === 'string' && /^(default|minimal|low|medium|high|xhigh|max)$/i.test(raw.fastEffort.trim())) {
     config.fastEffort = raw.fastEffort.trim().toLowerCase();
   }
+  if (Number.isFinite(raw.budgetMinutes)) config.budgetMinutes = clamp(Number(raw.budgetMinutes), 1, 120);
   if (Number.isInteger(raw.maxAgeDays)) config.maxAgeDays = clamp(raw.maxAgeDays, 0, 30);
   if (Number.isInteger(raw.repeatWindowDays)) config.repeatWindowDays = clamp(raw.repeatWindowDays, 0, 60);
   if (typeof raw.proxy === 'string') {
@@ -2521,6 +2525,13 @@ export function applyConfigPatch(base, patch) {
       throw new ConfigError('fastEffort 只能是 default / minimal / low / medium / high / xhigh / max');
     }
     config.fastEffort = value;
+  }
+  if ('budgetMinutes' in patch) {
+    const value = Number(patch.budgetMinutes);
+    if (!Number.isFinite(value) || value < 1 || value > 120) {
+      throw new ConfigError('budgetMinutes 必须是 1–120 之间的数字');
+    }
+    config.budgetMinutes = value;
   }
   if ('maxAgeDays' in patch) config.maxAgeDays = requireInteger(patch.maxAgeDays, 'maxAgeDays', 0, 30);
   if ('repeatWindowDays' in patch) config.repeatWindowDays = requireInteger(patch.repeatWindowDays, 'repeatWindowDays', 0, 60);
@@ -3020,10 +3031,19 @@ export function createRuntime(options = {}) {
   // 某些 provider 不接受显式 effort；首次失败后记住，后续直接走默认
   let effortRejected = false;
 
+  /** 生成总预算（分钟），可配置：budgetMinutes，默认 20。 */
+  function budgetMs(config) {
+    const minutes = Number.isFinite(config?.budgetMinutes) && config.budgetMinutes > 0
+      ? Math.min(120, config.budgetMinutes)
+      : GENERATION_BUDGET_DEFAULT_MIN;
+    return minutes * 60 * 1000;
+  }
+
   /** 批量调用（筛选/摘要/探索）默认用低推理档：这些任务不需要深思考，但要快。 */
   function batchEffort(config) {
     const raw = String(config?.fastEffort ?? 'low').trim().toLowerCase();
-    if (!raw || raw === 'default' || raw === 'inherit') return undefined;
+    // 'default' 的真实含义：用 route 上带的档位（即当前会话选的那一档），route 没有就交给 adapter 默认
+    if (!raw || raw === 'default' || raw === 'inherit') return 'follow';
     return ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(raw) ? raw : 'low';
   }
 
@@ -3032,6 +3052,8 @@ export function createRuntime(options = {}) {
     if (!llm || typeof llm.stream !== 'function') throw new Error('宿主没有可用的 llm 服务（llm.stream 不可用）');
 
     const controller = new AbortController();
+    // 'follow' = 用 route 上带的档位（当前会话选的）；否则用显式值
+    const effectiveEffort = effort === 'follow' ? route.reasoningEffort : effort;
     let text = '';
     let finishKind;
     const consume = async () => {
@@ -3043,7 +3065,7 @@ export function createRuntime(options = {}) {
         messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
         maxTokens,
         temperature,
-        ...(effort && !effortRejected ? { reasoningEffort: effort } : {}),
+        ...(effectiveEffort && !effortRejected ? { reasoningEffort: effectiveEffort } : {}),
         signal: controller.signal,
       });
       for await (const chunk of stream) {
@@ -3077,10 +3099,10 @@ export function createRuntime(options = {}) {
       clearTimeout(timer);
       const failure = controller.signal.aborted ? controller.signal.reason : error;
       const message = messageOf(failure);
-      if (effort && !effortRejected && /effort|reasoning|unsupported/i.test(message)) {
+      if (effectiveEffort && !effortRejected && /effort|reasoning|unsupported/i.test(message)) {
         // 这个模型不接受显式推理档：记住并退回默认，不重跑整个流程
         effortRejected = true;
-        log.warn(`模型不接受推理档 ${effort}，改用宿主默认：${message}`);
+        log.warn(`模型不接受推理档 ${effectiveEffort}，改用适配器默认：${message}`);
         return await callModel({ route, system, prompt, maxTokens, temperature, timeoutMs, label });
       }
       if (controller.signal.aborted) throw failure;
@@ -3583,7 +3605,7 @@ export function createRuntime(options = {}) {
   async function desktopMaterials(items, errors, date) {
     if (!items.length) return [];
     const [config, findSummary] = await Promise.all([loadConfig(), loadSummaryHistory(errors, date)]);
-    const deadline = clock().getTime() + GENERATION_BUDGET_MS;
+    const deadline = clock().getTime() + budgetMs(config);
     const materials = await mapPool(items, FETCH_CONCURRENCY, async (item) => {
       const material = await prepareSummaryMaterial(item, config, deadline, findSummary(item), true);
       if (!material) return { id: item.id, cached: true };
@@ -3882,8 +3904,8 @@ export function createRuntime(options = {}) {
 
   async function buildDigest() {
     const start = clock();
-    const deadline = start.getTime() + GENERATION_BUDGET_MS;
     const config = await loadConfig();
+    const deadline = start.getTime() + budgetMs(config);
     const batch = await collectCandidates(config, start);
     const { candidates, errors } = batch;
     const selectedRoute = candidates.length ? await routeFor(config) : null;
