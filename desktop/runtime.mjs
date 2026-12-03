@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.15.8';
+export const CODE_VERSION = '0.16.0';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -1817,45 +1817,6 @@ export function extractJsonPayload(text) {
   return undefined;
 }
 
-/**
- * 从「被截断的 JSON 数组」里抢救已经完整的元素。
- * 逐字符扫描配对大括号，能解析几个算几个——总比整批丢弃强。
- */
-export function salvageJsonArray(text) {
-  const raw = String(text ?? '').replace(/```[A-Za-z0-9_-]*/g, '');
-  const start = raw.indexOf('[');
-  const body = start >= 0 ? raw.slice(start + 1) : raw;
-  const items = [];
-  let depth = 0;
-  let buf = '';
-  let inString = false;
-  let escaped = false;
-  for (const ch of body) {
-    if (inString) {
-      buf += ch;
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') { inString = true; buf += ch; continue; }
-    if (ch === '{' || ch === '[') { depth += 1; buf += ch; continue; }
-    if (ch === '}' || ch === ']') {
-      depth -= 1;
-      buf += ch;
-      if (depth === 0) {
-        const parsed = tryJson(buf.trim());
-        if (parsed !== undefined && isPlainObject(parsed.value)) items.push(parsed.value);
-        buf = '';
-      }
-      if (depth < 0) break;
-      continue;
-    }
-    if (depth > 0) buf += ch;
-  }
-  return items;
-}
-
 function toIndex(value) {
   if (typeof value === 'number' && Number.isInteger(value)) return value;
   if (typeof value === 'string' && /^\s*\d+\s*$/.test(value)) return Number.parseInt(value, 10);
@@ -2363,6 +2324,9 @@ export function defaultConfig() {
     fastEffort: 'low',
     // 一次生成总共允许多少分钟（抓取 + 筛选 + 摘要），默认 20
     budgetMinutes: 20,
+    // 每个阶段可以单独指定模型："provider/model"，留空 = 用上面的主模型。
+    // 三个阶段各自独立调用、互不共享上下文，因此可以按阶段挑最合适的模型。
+    stageModels: { filter: '', summary: '', explore: '' },
     // 超过这个天数的一律不进候选（0 = 不限制）；防止 2025 年的老帖混进今天的简报
     maxAgeDays: 3,
     // 最近几天已经推过的条目不再重复推（0 = 不限制）
@@ -2421,6 +2385,14 @@ export function coerceConfig(raw) {
   if (Number.isFinite(raw.exploreRatio)) config.exploreRatio = clamp(Number(raw.exploreRatio), 0, 0.5);
   if (typeof raw.fastEffort === 'string' && /^(default|minimal|low|medium|high|xhigh|max)$/i.test(raw.fastEffort.trim())) {
     config.fastEffort = raw.fastEffort.trim().toLowerCase();
+  }
+  if (isPlainObject(raw.stageModels)) {
+    const stages = {};
+    for (const key of ['filter', 'summary', 'explore']) {
+      const value = raw.stageModels[key];
+      if (typeof value === 'string') stages[key] = value.trim().slice(0, 200);
+    }
+    config.stageModels = { ...config.stageModels, ...stages };
   }
   if (Number.isFinite(raw.budgetMinutes)) config.budgetMinutes = clamp(Number(raw.budgetMinutes), 1, 120);
   if (Number.isInteger(raw.maxAgeDays)) config.maxAgeDays = clamp(raw.maxAgeDays, 0, 30);
@@ -2565,6 +2537,21 @@ export function applyConfigPatch(base, patch) {
       throw new ConfigError('fastEffort 只能是 default / minimal / low / medium / high / xhigh / max');
     }
     config.fastEffort = value;
+  }
+  if ('stageModels' in patch) {
+    const value = patch.stageModels;
+    if (!isPlainObject(value)) throw new ConfigError('stageModels 必须是对象');
+    const next = { ...config.stageModels };
+    for (const key of ['filter', 'summary', 'explore']) {
+      if (!(key in value)) continue;
+      const raw = value[key];
+      if (raw === null || raw === undefined || raw === '') { next[key] = ''; continue; }
+      if (typeof raw !== 'string' || !/^[^/\s]+\/[^\s]+$/.test(raw.trim())) {
+        throw new ConfigError(`stageModels.${key} 必须写成 "provider/model" 或留空`);
+      }
+      next[key] = raw.trim().slice(0, 200);
+    }
+    config.stageModels = next;
   }
   if ('budgetMinutes' in patch) {
     const value = Number(patch.budgetMinutes);
@@ -3071,6 +3058,18 @@ export function createRuntime(options = {}) {
   // 某些 provider 不接受显式 effort；首次失败后记住，后续直接走默认
   let effortRejected = false;
 
+  /**
+   * 阶段路由：某个阶段没单独配模型就用主 route。
+   * 三个阶段是**独立调用**，各自只有自己的 prompt，不共享上下文。
+   */
+  function stageRoute(mainRoute, config, stage) {
+    const raw = String(config?.stageModels?.[stage] ?? '').trim();
+    if (!raw) return mainRoute;
+    const parsed = normalizeModelSelection(raw);
+    if (!parsed) return mainRoute;
+    return { ...parsed, source: `stage:${stage}` };
+  }
+
   /** 生成总预算（分钟），可配置：budgetMinutes，默认 20。 */
   function budgetMs(config) {
     const minutes = Number.isFinite(config?.budgetMinutes) && config.budgetMinutes > 0
@@ -3093,7 +3092,7 @@ export function createRuntime(options = {}) {
     return ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(raw) ? raw : 'low';
   }
 
-  async function callModelEx({ route, system, prompt, maxTokens, temperature, timeoutMs, label, effort, salvage = false }) {
+  async function callModelEx({ route, system, prompt, maxTokens, temperature, timeoutMs, label, effort }) {
     const llm = llmService();
     if (!llm || typeof llm.stream !== 'function') throw new Error('宿主没有可用的 llm 服务（llm.stream 不可用）');
 
@@ -3158,10 +3157,9 @@ export function createRuntime(options = {}) {
     }
 
     if (finishKind === 'max-tokens') {
-      // 截断时已经流出来的文本仍然有价值：能救一部分就不该整条丢掉
-      if (salvage && text.trim()) return { text, truncated: true };
+      // 截断的输出一律丢弃并重试：宁可这条没有摘要，也不接受写了一半的结果。
       throw new ModelOutputError(
-        `${label}失败：输出被 maxTokens（${maxTokens}）截断；推理模型会先吃掉预算，可减少候选条目或换非推理模型`,
+        `${label}失败：输出被 maxTokens（${maxTokens}）截断（推理模型会先吃掉预算）`,
       );
     }
     if (finishKind !== 'stop') {
@@ -3176,7 +3174,7 @@ export function createRuntime(options = {}) {
     const maxTokensFor = (list) => Math.min(16_384, Math.max(2_048, 1_200 + list.length * 110));
     const runOnce = async (list) => {
       const { system, prompt } = buildFilterPrompt(config, list, taste);
-      const { text, truncated } = await callModelEx({
+      const { text } = await callModelEx({
         route,
         effort: batchEffort(config),
         system,
@@ -3185,14 +3183,40 @@ export function createRuntime(options = {}) {
         temperature: 0.2,
         timeoutMs: FILTER_TIMEOUT_MS,
         label: '模型筛选',
-        salvage: true,
       });
-      // 被截断时先抢救已完整的判断项，救回来多少算多少（缺失的按保留处理）
-      const usable = truncated ? JSON.stringify(salvageJsonArray(text)) : text;
       try {
-        return parseFilterResponse(usable, list.length);
+        return parseFilterResponse(text, list.length);
       } catch (error) {
         throw new ModelOutputError(messageOf(error));
+      }
+    };
+
+    /**
+     * 一批筛不完就对半拆开重试——减少的是**每次要判断的条数**，不是输出质量。
+     * 拆到只剩 1 条还失败，才把这一条按「未判断→保留」处理。
+     */
+    const runBatch = async (list, depth = 0) => {
+      try {
+        return await runOnce(list);
+      } catch (error) {
+        const retriable = error instanceof ModelOutputError && /maxTokens/.test(messageOf(error));
+        if (!retriable || list.length <= 1 || depth >= 3) throw error;
+        const middle = Math.ceil(list.length / 2);
+        const halves = [list.slice(0, middle), list.slice(middle)];
+        errors.push(`一批 ${list.length} 条被截断，拆成 ${middle} + ${list.length - middle} 条重试`);
+        const outcomes = await Promise.allSettled(halves.map((half) => runBatch(half, depth + 1)));
+        const parsed = { results: [], duplicates: 0, unknownKeep: 0 };
+        for (const [i, outcome] of outcomes.entries()) {
+          if (outcome.status === 'rejected') {
+            errors.push(`拆出的第 ${i + 1} 小组仍失败：${messageOf(outcome.reason)}，该组按保留处理`);
+            parsed.results.push(...Array(halves[i].length).fill(null));
+          } else {
+            parsed.results.push(...outcome.value.results);
+            parsed.duplicates += outcome.value.duplicates;
+            parsed.unknownKeep += outcome.value.unknownKeep;
+          }
+        }
+        return parsed;
       }
     };
 
@@ -3208,7 +3232,7 @@ export function createRuntime(options = {}) {
     };
     const firstBatches = splitInto(candidates);
     if (firstBatches.length > 1) {
-      const outcomes = await Promise.allSettled(firstBatches.map(runOnce));
+      const outcomes = await Promise.allSettled(firstBatches.map((batch) => runBatch(batch)));
       const parsed = { results: [], duplicates: 0, unknownKeep: 0 };
       let failed = 0;
       for (const [i, outcome] of outcomes.entries()) {
@@ -3228,7 +3252,7 @@ export function createRuntime(options = {}) {
     }
 
     try {
-      return await runOnce(candidates);
+      return await runBatch(candidates);
     } catch (error) {
       if (!(error instanceof ModelOutputError) || candidates.length <= 12) throw error;
       const middle = Math.ceil(candidates.length / 2);
@@ -3580,19 +3604,30 @@ export function createRuntime(options = {}) {
     });
     if (!route) return heuristic();
     try {
-      const { system, prompt } = buildExplorePrompt(gated, Math.min(count, gated.length));
-      const { text, truncated } = await callModelEx({
-        route, system, prompt,
-        effort: batchEffort(await loadConfig()),
-        maxTokens: 1_600,
-        temperature: 0.5,
-        timeoutMs: 90_000,
-        label: '探索位挑选',
-        salvage: true,
-      });
-      // 截断时把已经给出的编号抢救出来；一个都没有才回退启发式
-      const usable = truncated ? JSON.stringify(salvageJsonArray(text)) : text;
-      const picked = readExplorationChoices(usable, gated, Math.min(count, gated.length));
+      const want = Math.min(count, gated.length);
+      const askExplore = async (list) => {
+        const built = buildExplorePrompt(list, Math.min(count, list.length));
+        const { text } = await callModelEx({
+          route,
+          system: built.system,
+          prompt: built.prompt,
+          effort: batchEffort(await loadConfig()),
+          maxTokens: 1_600,
+          temperature: 0.5,
+          timeoutMs: 90_000,
+          label: '探索位挑选',
+        });
+        return readExplorationChoices(text, list, Math.min(count, list.length));
+      };
+      let picked;
+      try {
+        picked = await askExplore(gated);
+      } catch (error) {
+        // 截断就重试：缩小候选池（不是接受半截输出），让模型在同样的预算内做得完
+        if (!/maxTokens|截断/.test(messageOf(error)) || gated.length <= count) throw error;
+        errors.push(`探索位挑选被截断，缩小候选池后重试：${messageOf(error)}`);
+        picked = await askExplore(gated.slice(0, Math.max(count * 3, 8)));
+      }
       if (picked === null) throw new Error('模型没有返回有效的探索编号');
       return picked.map(({ item, topic }) => ({
         ...item,
@@ -3689,8 +3724,6 @@ export function createRuntime(options = {}) {
       temperature: 0.3,
       timeoutMs: Math.min(SUMMARY_TIMEOUT_MS, deadline - clock().getTime()),
       label: compact ? '摘要生成（紧凑重试）' : '摘要生成',
-      // 摘要被截断时前半段通常已经可用，丢掉太浪费
-      salvage: true,
     });
     await mapPool(items, FETCH_CONCURRENCY, async (item) => {
       const key = summaryCacheKey(item.id);
@@ -3706,26 +3739,20 @@ export function createRuntime(options = {}) {
         const { body } = material;
         const text = await withModelSlot(async () => {
           if (clock().getTime() >= deadline) return null;
-          const accept = (result) => {
-            const short = sanitizeSummary(result.text);
-            // 截断但已经有完整的一两句，就用它——比空着或者退回英文原文强
-            if (result.truncated) return short.length >= 40 ? short : null;
-            return short;
+          // 截断/超时一律丢弃重试；重试时减少素材量，但仍然要求把摘要写完
+          const retriable = (error) => {
+            const message = messageOf(error);
+            return (error instanceof ModelOutputError && /maxTokens/.test(message))
+              || /超时|timeout|aborted/i.test(message);
           };
           try {
-            const first = accept(await ask(item, body));
-            if (first) return first;
-            if (clock().getTime() >= deadline) return null;
-            // 第一次没成：只给标题和前 300 字，要求一句话
-            const second = accept(await ask(item, String(body || '').slice(0, 300), true));
-            return second;
+            const { text } = await ask(item, body);
+            return text;
           } catch (error) {
-            const message = messageOf(error);
-            const retriable = (error instanceof ModelOutputError && /maxTokens/.test(message))
-              || /超时|timeout|aborted/i.test(message);
-            if (!retriable) throw error;
+            if (!retriable(error)) throw error;
             if (clock().getTime() >= deadline) return null;
-            return accept(await ask(item, String(body || '').slice(0, 300), true));
+            const { text } = await ask(item, String(body || '').slice(0, 800), true);
+            return text;
           }
         });
         if (text === null) {
@@ -3925,7 +3952,8 @@ export function createRuntime(options = {}) {
     // 第三个参数是「已经展示的条目」：探索位必须和它们不同，
     // 不能拿全部 kept 去比，否则从 truncated 里挑出来的会被自己判定成重复。
     const explorePicked = await pickExplorationItems(
-      explorePool, exploreCount, selection.items, `${date}|${config.interests.slice(0, 40)}`, route, errors,
+      explorePool, exploreCount, selection.items, `${date}|${config.interests.slice(0, 40)}`,
+      stageRoute(route, config, 'explore'), errors,
     );
     if (explorePicked.length) {
       const exploreIds = new Set(explorePicked.map((item) => item.id));
@@ -3988,7 +4016,7 @@ export function createRuntime(options = {}) {
       errors.push(`${cause}，本次未做模型筛选：按发布时间倒序保留全部候选`);
     } else {
       try {
-        judgement = await filterWithModel(route, config, candidates, errors);
+        judgement = await filterWithModel(stageRoute(route, config, 'filter'), config, candidates, errors);
       } catch (error) {
         filterMode = 'fallback';
         errors.push(`模型筛选失败：${messageOf(error)}；本次按发布时间倒序保留全部候选`);
@@ -3998,7 +4026,7 @@ export function createRuntime(options = {}) {
     const selected = await selectReviewedItems(batch, config, judgement, route, {
       fallback: filterMode === 'fallback',
     });
-    await summarizeItems(selected.items, config, route, errors, deadline, batch.date);
+    await summarizeItems(selected.items, config, stageRoute(route, config, 'summary'), errors, deadline, batch.date);
     return assembleDigest(batch, selected, filterMode);
   }
 

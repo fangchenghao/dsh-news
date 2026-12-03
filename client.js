@@ -108,6 +108,11 @@ window.__ModuleLoader__.load({
       candidatesLabel: '候选上限',
       candidatesHint: '每天送进模型筛选的候选数',
       itemsLabel: '保留上限',
+      stageTitle: '分阶段模型（可选）',
+      stageHint: '筛选 / 摘要 / 探索是三个独立调用，各自不共享上下文。这里可以按阶段挑不同模型，留空 = 用上面的主模型。',
+      stageFilter: '筛选（判断留弃）',
+      stageSummary: '摘要（写中文总结）',
+      stageExplore: '探索位（挑额外条目）',
       fastEffortLabel: '推理档位',
       fastEffortHint: '插件生成简报时用的思考档位。低档快很多，更容易在预算内跑完。',
       maxAgeLabel: '时效窗口（天）',
@@ -511,6 +516,8 @@ a.rssnews_set_itemTitle:hover{text-decoration:underline;text-underline-offset:3p
 .rssnews_set_footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding-top:4px}
 .rssnews_set_btn.is-danger{color:var(--dsw-alias-state-danger-primary);border-color:var(--dsw-alias-state-danger-primary)}
 .rssnews_set_badge{font-size:11px;line-height:16px;padding:1px 6px;border-radius:4px;color:var(--dsw-alias-state-business-primary);border:.5px solid var(--dsw-alias-state-business-primary)}
+.rssnews_set_stageInput{max-width:320px}
+.rssnews_set_span{display:flex;flex-direction:column;gap:6px}
 .rssnews_set_profile{white-space:pre-wrap;font-size:12px;line-height:20px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l1);border-radius:8px;padding:10px 12px;max-height:260px;overflow:auto}
 .rssnews_set_mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);word-break:break-all}
 .rssnews_set_group{display:flex;flex-direction:column;gap:12px;padding-top:6px}
@@ -2044,6 +2051,26 @@ function SourceRow(props) {
                   patch({ budgetMinutes: raw === '' ? undefined : Number(raw) })
                 },
               }),
+            ),
+            h('div', { className: 'rssnews_set_span' },
+              h('div', { className: 'rssnews_set_label' }, T.stageTitle),
+              h('div', { className: 'rssnews_set_hint' }, T.stageHint),
+              ...(['filter', 'summary', 'explore'].map((stage) => {
+                const label = stage === 'filter' ? T.stageFilter : stage === 'summary' ? T.stageSummary : T.stageExplore
+                const current = String(((draft.stageModels || {})[stage]) || '')
+                return h('div', { key: stage, className: 'rssnews_set_bar' },
+                  h('span', { className: 'rssnews_set_label' }, label),
+                  h('span', { className: 'rssnews_set_grow' }),
+                  h('input', {
+                    className: 'rssnews_set_input rssnews_set_stageInput',
+                    value: current,
+                    placeholder: '留空 = 用主模型（provider/model）',
+                    onChange: (e) => patch({
+                      stageModels: Object.assign({}, draft.stageModels || {}, { [stage]: e.target.value }),
+                    }),
+                  }),
+                )
+              })),
             ),
             h(Field, { label: T.maxAgeLabel, hint: T.maxAgeHint },
               h('input', {

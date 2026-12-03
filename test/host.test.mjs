@@ -1079,16 +1079,40 @@ test('配置：budgetMinutes 与 fastEffort 的校验与默认值', () => {
   assert.equal(coerced.fastEffort, 'default', '大小写归一');
 });
 
-test('salvageJsonArray: 从被截断的数组里救出完整对象', () => {
-  const cut = '[{"i":1,"keep":true},{"i":2,"keep":false},{"i":3,"kee';
-  const items = news.salvageJsonArray(cut);
-  assert.equal(items.length, 2);
-  assert.equal(items[0].i, 1);
-  assert.equal(items[1].keep, false);
-  // 花括号出现在字符串里也不能打乱配对
-  const tricky = '[{"i":1,"reason":"用了 { 和 } 符号"},{"i":2,"ke';
-  assert.equal(news.salvageJsonArray(tricky).length, 1);
-  assert.equal(news.salvageJsonArray('完全不是 JSON').length, 0);
+
+test('配置：分阶段模型必须是 provider/model 或留空', () => {
+  const base = news.defaultConfig();
+  assert.deepEqual(base.stageModels, { filter: '', summary: '', explore: '' });
+  const ok = news.applyConfigPatch(base, { stageModels: { summary: 'gpugeek/Vendor2/Claude-5.5-opus' } });
+  assert.equal(ok.stageModels.summary, 'gpugeek/Vendor2/Claude-5.5-opus');
+  assert.equal(ok.stageModels.filter, '', '未提供的阶段保持原值');
+  assert.throws(() => news.applyConfigPatch(base, { stageModels: { filter: '没有斜杠' } }), /provider\/model/);
+  const cleared = news.applyConfigPatch(ok, { stageModels: { summary: '' } });
+  assert.equal(cleared.stageModels.summary, '');
+});
+
+test('generate: 某阶段单独配模型时，该阶段调用使用该模型', async (t) => {
+  const seen = [];
+  const llm = makeLlm();
+  const baseStream = llm.stream.bind(llm);
+  llm.stream = (request) => {
+    seen.push({ model: request.model, system: String(request.system || '').slice(0, 20) });
+    return baseStream(request);
+  };
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, {
+    services: { llm },
+    execCurl: makeCurl({ [source.url]: makeFeed(3) }),
+    config: smallConfig({
+      sources: [source],
+      maxItems: 2,
+      stageModels: { filter: 'other-provider/other-model' },
+    }),
+  });
+  const result = await runtime.generate();
+  assert.equal(result.ok, true, result.error);
+  assert.ok(seen.some((call) => call.model === 'other-model'), '筛选阶段应走单独配的模型');
+  assert.ok(seen.some((call) => call.model === 'test-model'), '其余阶段仍用主模型');
 });
 
 test('路由：GET /models 返回 provider 与模型清单', async (t) => {
@@ -1609,23 +1633,22 @@ test('generate: 模型返回非 JSON → fallback，并保留全部候选', asyn
   assert.equal(result.digest.items.length, 4);
 });
 
-test('generate: 候选超过 12 条自动分批；某批被截断时抢救出已完整的判断', async (t) => {
-  const prompts = [];
+test('generate: 某批被截断时对半拆开重试，而不是接受半截结果', async (t) => {
+  const counts = [];
   const llm = makeLlm({
     filter: (prompt) => {
-      prompts.push(prompt);
-      const n = prompts.length;
-      if (n === 1) {
-        // 第一批：思考把预算烧光，只吐出 1 条完整判断就被截断
+      const n = Number(/共 (\d+) 条/.exec(prompt)?.[1] ?? 0);
+      counts.push(n);
+      // 大于 5 条就「截断」，逼它拆成更小的批
+      if (n > 5) {
         return {
           __chunks: [
-            { type: 'text-delta', text: '[{"i":1,"keep":true,"category":"模型与评测","reason":"值得看"},{"i":2,"keep":' },
+            { type: 'text-delta', text: '[{"i":1,"keep":true},{"i":2,' },
             { type: 'finish', reason: { kind: 'max-tokens' } },
           ],
         };
       }
-      // 后续批次：正常给出判断
-      return filterJson(prompt, (i) => i <= 2);
+      return filterJson(prompt, (i) => i === 1);
     },
   });
   const execCurl = makeCurl({ 'https://many.example/rss': makeFeed(15) });
@@ -1639,12 +1662,12 @@ test('generate: 候选超过 12 条自动分批；某批被截断时抢救出已
   });
   const result = await runtime.generate();
   assert.equal(result.ok, true, result.error);
-  assert.equal(result.digest.filterMode, 'llm', '部分批成功时不应整体退化为兜底');
-  assert.equal(prompts.length, 2, '15 条候选应拆成 12 + 3 两批');
-  assert.ok(
-    result.digest.items.some((item) => item.title === 'Story 1 about AI' && !item.reason.includes('未给出判断')),
-    '被截断那批里抢救出的判断要生效',
-  );
+  assert.equal(result.digest.filterMode, 'llm', '拆分后应能筛成，不该整体退化');
+  assert.ok(counts.some((n) => n > 5), '先按大批试');
+  assert.ok(counts.some((n) => n <= 5), '被截断后应拆成更小的批重试');
+  assert.ok(result.digest.errors.some((line) => /截断/.test(line) && /拆成/.test(line)));
+  // 半截输出里那条 keep=true 不该被当成有效判断，必须来自完整的那次调用
+  assert.ok(result.digest.items.length > 0);
 });
 
 test('generate: 某批返回无法解析时该批按保留处理，其他批的正常判断照常使用', async (t) => {
