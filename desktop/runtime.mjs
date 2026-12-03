@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.16.0';
+export const CODE_VERSION = '0.16.1';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -3222,8 +3222,8 @@ export function createRuntime(options = {}) {
 
     // 一次性喂 80 条很容易超时（推理模型 120 秒都跑不完）；按 40 条一批并行，
     // 单批失败只影响那一批，不会让整天退化成兜底模式。
-    // 每批越小，单次推理越短，越不容易把预算烧光。12 条一批性价比最高。
-    const BATCH_SIZE = 12;
+    // 每批越小，单次推理越短。实测 12 条仍会撞截断，降到 8 条。
+    const BATCH_SIZE = 8;
     const splitInto = (list) => {
       if (list.length <= BATCH_SIZE) return [list];
       const out = [];
@@ -3720,10 +3720,12 @@ export function createRuntime(options = {}) {
       route,
       effort: batchEffort(config),
       ...buildSummaryPrompt({ ...item, body, compact }),
-      maxTokens: compact ? 900 : 2_400,
+      // 重试只压缩「素材」，输出预算保持不变：推理本身就要吃掉几百 tokens，
+      // 把 maxTokens 一起砍到 900 等于让它连正文都写不出来。
+      maxTokens: 2_400,
       temperature: 0.3,
       timeoutMs: Math.min(SUMMARY_TIMEOUT_MS, deadline - clock().getTime()),
-      label: compact ? '摘要生成（紧凑重试）' : '摘要生成',
+      label: compact ? '摘要生成（缩减素材重试）' : '摘要生成',
     });
     await mapPool(items, FETCH_CONCURRENCY, async (item) => {
       const key = summaryCacheKey(item.id);
@@ -3745,15 +3747,21 @@ export function createRuntime(options = {}) {
             return (error instanceof ModelOutputError && /maxTokens/.test(message))
               || /超时|timeout|aborted/i.test(message);
           };
-          try {
-            const { text } = await ask(item, body);
-            return text;
-          } catch (error) {
-            if (!retriable(error)) throw error;
+          const attempts = [body, String(body || '').slice(0, 800), ''];
+          let lastError;
+          for (const [index, material] of attempts.entries()) {
             if (clock().getTime() >= deadline) return null;
-            const { text } = await ask(item, String(body || '').slice(0, 800), true);
-            return text;
+            // 第二轮起标记 compact：prompt 里会要求写得更短，但输出预算不降
+            try {
+              const { text } = await ask(item, material, index > 0);
+              return text;
+            } catch (error) {
+              if (!retriable(error)) throw error;
+              lastError = error;
+              if (index === attempts.length - 1) throw lastError;
+            }
           }
+          return null;
         });
         if (text === null) {
           if (saved) useSavedSummary(item, saved);

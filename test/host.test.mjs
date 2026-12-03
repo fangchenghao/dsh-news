@@ -1080,6 +1080,38 @@ test('配置：budgetMinutes 与 fastEffort 的校验与默认值', () => {
 });
 
 
+test('摘要：截断时重试不缩小输出预算，且最多重试三次', async (t) => {
+  const attempts = [];
+  const llm = makeLlm();
+  const baseStream = llm.stream.bind(llm);
+  llm.stream = (request) => {
+    if (String(request.system || '').startsWith('你是中文科技编辑')) {
+      attempts.push({ maxTokens: request.maxTokens, promptLength: JSON.stringify(request.messages).length });
+      return (async function* truncated() {
+        yield { type: 'text-delta', text: '写了一半的摘要' };
+        yield { type: 'finish', reason: { kind: 'max-tokens' } };
+      })();
+    }
+    return baseStream(request);
+  };
+  const source = smallConfig().sources[0];
+  const longArticle = '<article><p>' + '正文段落内容。'.repeat(120) + '</p></article>';
+  const { runtime } = await makeRuntime(t, {
+    services: { llm },
+    execCurl: makeCurl({
+      [source.url]: makeFeed(1),
+      'https://many.example/posts/1': longArticle,
+    }),
+    config: smallConfig({ sources: [source], maxItems: 1 }),
+  });
+  const result = await runtime.generate();
+  assert.equal(result.ok, true, result.error);
+  assert.equal(attempts.length, 3, '应该重试到三次上限');
+  assert.ok(attempts.every((a) => a.maxTokens === 2_400), '重试不缩小输出预算');
+  assert.ok(attempts[1].promptLength < attempts[0].promptLength, '重试压缩的是素材');
+  assert.equal(result.digest.items[0].summary, '', '截断的输出一律丢弃');
+});
+
 test('配置：分阶段模型必须是 provider/model 或留空', () => {
   const base = news.defaultConfig();
   assert.deepEqual(base.stageModels, { filter: '', summary: '', explore: '' });
@@ -1707,8 +1739,11 @@ test('generate: 探索位从被滤掉的条目里补几条，并带 explore 标�
   const result = await runtime.generate()
   assert.equal(result.ok, true, result.error)
   const explored = result.digest.items.filter((item) => item.explore)
+  const regular = result.digest.items.filter((item) => !item.explore)
   assert.ok(explored.length >= 1, '应该有探索位')
-  assert.ok(result.digest.items.length <= 6, '探索位不能突破每日上限')
+  // 探索位是每日上限之外的额外内容（0.15.3 起的语义）
+  assert.ok(regular.length <= 6, '常规项不超过 maxItems')
+  assert.equal(result.digest.items.length, regular.length + explored.length)
   assert.ok(result.digest.errors.some((line) => /探索位/.test(line)))
 })
 
