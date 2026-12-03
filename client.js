@@ -108,8 +108,8 @@ window.__ModuleLoader__.load({
       candidatesLabel: '候选上限',
       candidatesHint: '每天送进模型筛选的候选数',
       itemsLabel: '保留上限',
-      fastEffortLabel: '批量调用推理档',
-      fastEffortHint: '筛选/摘要/探索用的推理档。default = 用你在对话框里选的那一档；低档快很多，更容易在预算内跑完。',
+      fastEffortLabel: '推理档位',
+      fastEffortHint: '插件生成简报时用的思考档位。低档快很多，更容易在预算内跑完。',
       maxAgeLabel: '时效窗口（天）',
       maxAgeHint: '发布超过这么多天的条目不进简报；0 = 不限制。默认 3。',
       repeatLabel: '重复窗口（天）',
@@ -626,6 +626,10 @@ a.rssnews_set_itemTitle:hover{text-decoration:underline;text-underline-offset:3p
   body: JSON.stringify({ id, vote }),
 })
 const learnTaste = () => callApi('/api/dsh-news/learn', { method: 'POST' })
+const fetchModels = (provider, model) => callApi(
+  '/api/dsh-news/models' + (provider && model
+    ? '?provider=' + encodeURIComponent(provider) + '&model=' + encodeURIComponent(model)
+    : ''))
 const checkUpdateApi = () => callApi('/api/dsh-news/update')
 const applyUpdateApi = () => callApi('/api/dsh-news/update/apply', { method: 'POST' })
 const testSource = (source) => callApi('/api/dsh-news/source/test', {
@@ -1651,6 +1655,8 @@ function SourceRow(props) {
       const [testResults, setTestResults] = useState({})
       const [testingId, setTestingId] = useState('')
       const [learning, setLearning] = useState(false)
+      const [modelCatalog, setModelCatalog] = useState(null)
+      const [efforts, setEfforts] = useState([])
       const [updateInfo, setUpdateInfo] = useState(null)
       const [checking, setChecking] = useState(false)
       const [applying, setApplying] = useState(false)
@@ -1696,6 +1702,26 @@ function SourceRow(props) {
         const timer = setTimeout(() => { if (alive.current) setNotice('') }, 2400)
         return () => clearTimeout(timer)
       }, [notice])
+
+      useEffect(() => {
+        let cancelled = false
+        fetchModels()
+          .then((body) => { if (!cancelled && body && body.ok) setModelCatalog(body.providers || []) })
+          .catch(() => {})
+        return () => { cancelled = true }
+      }, [])
+
+      const modelProvider = (draft && draft.model && draft.model.provider) || ''
+      const modelName = (draft && draft.model && draft.model.model) || ''
+
+      useEffect(() => {
+        if (!modelProvider || !modelName) { setEfforts([]); return undefined }
+        let cancelled = false
+        fetchModels(modelProvider, modelName)
+          .then((body) => { if (!cancelled && body && body.ok) setEfforts(body.efforts || []) })
+          .catch(() => { if (!cancelled) setEfforts([]) })
+        return () => { cancelled = true }
+      }, [modelProvider, modelName])
 
       const onCheckUpdate = useCallback(async () => {
         if (checking) return
@@ -2001,11 +2027,9 @@ function SourceRow(props) {
                 value: draft.fastEffort || 'low',
                 onChange: (e) => patch({ fastEffort: e.target.value }),
               },
-                h('option', { value: 'default' }, 'default（跟随当前会话的思考档）'),
-                h('option', { value: 'minimal' }, 'minimal'),
-                h('option', { value: 'low' }, 'low（推荐）'),
-                h('option', { value: 'medium' }, 'medium'),
-                h('option', { value: 'high' }, 'high'),
+                h('option', { value: 'default' }, 'default（模型自身默认）'),
+                ...((efforts.length ? efforts : ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+                  .map((id) => h('option', { key: id, value: id }, id === 'low' ? 'low（推荐）' : id))),
               ),
             ),
             h(Field, { label: '生成总预算（分钟）', hint: '抓取 + 筛选 + 摘要合计允许多久，默认 20。到点还没写完的条目不生成摘要。' },
@@ -2070,20 +2094,26 @@ function SourceRow(props) {
           ),
           h('div', { className: 'rssnews_set_grid' },
             h(Field, { label: T.provider },
-              h('input', {
+              h('select', {
                 className: 'rssnews_set_input',
                 value: model.provider || '',
-                placeholder: '留空跟随默认',
-                onChange: (e) => patch({ model: Object.assign({}, model, { provider: e.target.value }) }),
-              }),
+                onChange: (e) => patch({ model: Object.assign({}, model, { provider: e.target.value, model: '' }) }),
+              },
+                h('option', { value: '' }, '（用宿主默认）'),
+                ...((modelCatalog || []).map((p) => h('option', { key: p.id, value: p.id }, p.name))),
+              ),
             ),
             h(Field, { label: T.model, hint: T.modelHint },
-              h('input', {
+              h('select', {
                 className: 'rssnews_set_input',
                 value: model.model || '',
-                placeholder: '留空跟随默认',
+                disabled: !model.provider,
                 onChange: (e) => patch({ model: Object.assign({}, model, { model: e.target.value }) }),
-              }),
+              },
+                h('option', { value: '' }, '（用宿主默认）'),
+                ...((((modelCatalog || []).find((p) => p.id === model.provider) || {}).models || [])
+                  .map((m) => h('option', { key: m.id, value: m.id }, m.name))),
+              ),
             ),
           ),
           h('label', { className: 'rssnews_set_check' },

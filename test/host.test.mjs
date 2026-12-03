@@ -1079,6 +1079,26 @@ test('配置：budgetMinutes 与 fastEffort 的校验与默认值', () => {
   assert.equal(coerced.fastEffort, 'default', '大小写归一');
 });
 
+test('路由：GET /models 返回 provider 与模型清单', async (t) => {
+  const llm = makeLlm();
+  llm.listProviders = async () => [{ id: 'test-provider', name: 'Test' }];
+  llm.listModels = async () => [{ id: 'test-model', name: 'Test Model' }];
+  llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } });
+  const { runtime } = await makeRuntime(t, { services: { llm }, execCurl: defaultCurl(), config: smallConfig() });
+  const ctx = makeFakeCtx({ llm });
+  news.registerRoutes(ctx, runtime);
+
+  const plain = await callRoute(ctx, news.ROUTE_PATHS.models, { method: 'GET' });
+  assert.equal(plain.json.ok, true);
+  assert.deepEqual(plain.json.providers, [{ id: 'test-provider', name: 'Test', models: [{ id: 'test-model', name: 'Test Model' }] }]);
+
+  const withModel = await callRoute(ctx, news.ROUTE_PATHS.models, {
+    method: 'GET',
+    url: news.ROUTE_PATHS.models + '?provider=test-provider&model=test-model',
+  });
+  assert.deepEqual(withModel.json.efforts, ['low', 'high']);
+});
+
 test('collapseDuplicates: 聚合源与原始源同一件事只留一条', () => {
   const items = [
     { title: '特努斯施压 Siri 掌门人，苹果 AI 不能再等了 - 爱范儿', source: 'Google News · AI 关键词', sourceId: 'google-news-ai', summary: '聚合源的一句话。', excerpt: '' },
@@ -2267,7 +2287,7 @@ test('tick: config.enabled=false 不生成', async (t) => {
 // HTTP 路由
 // ---------------------------------------------------------------------------
 
-test('路由：注册 10 条 exact 路由，method/path 正确', async (t) => {
+test('路由：注册 11 条 exact 路由，method/path 正确', async (t) => {
   const { runtime } = await makeRuntime(t, { services: { llm: makeLlm() }, execCurl: defaultCurl(), config: smallConfig() });
   const ctx = makeFakeCtx({ llm: makeLlm() });
   news.registerRoutes(ctx, runtime);
@@ -2284,6 +2304,7 @@ test('路由：注册 10 条 exact 路由，method/path 正确', async (t) => {
       'exact /api/dsh-news/taste/reset',
       'exact /api/dsh-news/update',
       'exact /api/dsh-news/update/apply',
+      'exact /api/dsh-news/models',
     ],
   );
 });
@@ -2466,7 +2487,7 @@ test('路由：GET digest 支持 date 参数、缺省今天、坏日期 400', as
 // 宿主注册（apply / prompt / scheduler）
 // ---------------------------------------------------------------------------
 
-test('apply: 注册 10 条路由 + systemPrompt 段（interpolate:false）+ 定时器，dispose 后清理', async (t) => {
+test('apply: 注册 11 条路由 + systemPrompt 段（interpolate:false）+ 定时器，dispose 后清理', async (t) => {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'dsh-news-apply-'));
   const previous = process.env.DSH_NEWS_HOME;
   process.env.DSH_NEWS_HOME = root;
@@ -2480,7 +2501,7 @@ test('apply: 注册 10 条路由 + systemPrompt 段（interpolate:false）+ 定�
   news.apply(ctx, {});
   await new Promise((resolve) => setTimeout(resolve, 80));
 
-  assert.equal(ctx.routes.length, 10);
+  assert.equal(ctx.routes.length, 11);
   assert.equal(ctx.prompts.length, 1);
   const section = ctx.prompts[0];
   assert.equal(section.name, 'plugin:dsh-news-digest');

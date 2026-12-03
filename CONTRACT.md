@@ -590,3 +590,23 @@ id，因为 URL 稳定）每天都会被重新推一次，投票自然跟着复�
 
 **生成总预算可调**：`budgetMinutes`（1–120，默认 20），替换原 `GENERATION_BUDGET_MS` 常量，
 设置页有输入框。两处 deadline（Harness 生成 / 桌面素材准备）都读它。
+
+## 27. 模型与推理档改为显式选择（0.15.7）
+
+用户指出的问题：定时跑在后台，**没有「当前会话」**，所以 `default（跟随当前会话的思考档）` 这个说法
+对插件毫无意义。改成直接选模型和档位：
+
+**新增接口** `GET /api/dsh-news/models[?provider=&model=]`
+
+- 无参数：返回 `{ providers: [{ id, name, models: [{id,name}] }] }`，来自 `llm.listProviders()` + `llm.listModels()`；
+- 带 `provider` + `model`：额外返回 `{ efforts: [...] }`，来自 `llm.resolveModelInfo()` 的
+  `reasoning.efforts`（即该模型真实支持的档位，不再硬编码六档）。
+
+**设置页**
+
+- Provider / 模型：自由输入换成**下拉**，选项来自上面接口；留空 = 用宿主默认（`config.model` 为空时走
+  `agentDefaultModel` → `settings`）；
+- 推理档位：下拉，选项优先用该模型声明的 `efforts`，拿不到才退回通用六档；`default（模型自身默认）`
+  表示不传 `reasoningEffort`，交给适配器默认。
+
+`batchEffort()` 不再返回 `'follow'`——定时任务没有会话可跟。

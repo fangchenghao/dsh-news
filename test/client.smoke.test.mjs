@@ -206,7 +206,8 @@ test('设置保存只发编辑过的字段，保留桌面聊天及保存期间�
   time(render()).props.onChange({ target: { value: '09:30' } })
   release()
   await pending
-  assert.deepEqual(reads, ['/api/dsh-news/state?view=settings'])
+  // 设置页还会拉一次模型目录（模型/推理档下拉），这里只校验 state 读取
+  assert.deepEqual(reads.filter((u) => !String(u).includes('/models')), ['/api/dsh-news/state?view=settings'])
   assert.deepEqual(submitted, { maxItems: 12 })
   const screen = render()
   assert.equal(number(screen).props.value, 12)

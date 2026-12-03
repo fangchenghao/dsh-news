@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.15.6';
+export const CODE_VERSION = '0.15.7';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -60,6 +60,7 @@ export const ROUTE_PATHS = {
   tasteReset: '/api/dsh-news/taste/reset',
   update: '/api/dsh-news/update',
   updateApply: '/api/dsh-news/update/apply',
+  models: '/api/dsh-news/models',
 };
 
 export const SOURCE_TYPES = [
@@ -3042,8 +3043,8 @@ export function createRuntime(options = {}) {
   /** 批量调用（筛选/摘要/探索）默认用低推理档：这些任务不需要深思考，但要快。 */
   function batchEffort(config) {
     const raw = String(config?.fastEffort ?? 'low').trim().toLowerCase();
-    // 'default' 的真实含义：用 route 上带的档位（即当前会话选的那一档），route 没有就交给 adapter 默认
-    if (!raw || raw === 'default' || raw === 'inherit') return 'follow';
+    // 'default' = 不传档位，交给模型/适配器自己的默认值
+    if (!raw || raw === 'default' || raw === 'inherit') return undefined;
     return ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(raw) ? raw : 'low';
   }
 
@@ -4172,6 +4173,52 @@ export function createRuntime(options = {}) {
     });
   }
 
+  /** 列出宿主可用的 provider / model，以及某个模型的推理档位，供设置页做下拉。 */
+  async function handleModels(request) {
+    const llm = llmService();
+    if (!llm || typeof llm.listProviders !== 'function') {
+      return { body: { ok: false, error: '宿主没有可用的 llm 服务' } };
+    }
+    let url;
+    try {
+      url = new URL(request?.url ?? '/', 'http://127.0.0.1');
+    } catch {
+      url = new URL('http://127.0.0.1/');
+    }
+    const wantedProvider = String(url.searchParams.get('provider') ?? '').trim();
+    const wantedModel = String(url.searchParams.get('model') ?? '').trim();
+
+    const providers = [];
+    try {
+      for (const provider of await llm.listProviders()) {
+        let models = [];
+        try {
+          models = await llm.listModels(provider.id);
+        } catch {
+          models = [];
+        }
+        providers.push({
+          id: provider.id,
+          name: provider.name || provider.id,
+          models: (models || []).map((model) => ({ id: model.id, name: model.name || model.id })),
+        });
+      }
+    } catch (error) {
+      return { body: { ok: false, error: `读取模型列表失败：${messageOf(error)}` } };
+    }
+
+    let efforts = [];
+    if (wantedProvider && wantedModel && typeof llm.resolveModelInfo === 'function') {
+      try {
+        const info = await llm.resolveModelInfo(wantedProvider, wantedModel);
+        efforts = (info?.reasoning?.efforts || []).map((effort) => effort.id);
+      } catch {
+        efforts = [];
+      }
+    }
+    return { body: { ok: true, providers, efforts } };
+  }
+
   async function handleUpdateCheck() {
     return { body: await checkUpdate(true) };
   }
@@ -4250,6 +4297,7 @@ export function createRuntime(options = {}) {
     resetTaste,
     handleUpdateCheck,
     handleUpdateApply,
+    handleModels,
     checkUpdate,
     isRunning: () => running,
     lastError: () => lastError,
@@ -4272,6 +4320,7 @@ const ROUTE_DEFS = [
   { method: 'POST', path: ROUTE_PATHS.tasteReset, run: (runtime) => runtime.handleTasteReset() },
   { method: 'GET', path: ROUTE_PATHS.update, run: (runtime) => runtime.handleUpdateCheck() },
   { method: 'POST', path: ROUTE_PATHS.updateApply, run: (runtime) => runtime.handleUpdateApply() },
+  { method: 'GET', path: ROUTE_PATHS.models, run: (runtime, request) => runtime.handleModels(request) },
 ];
 
 function makeHandler(runtime, def, log) {
