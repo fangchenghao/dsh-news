@@ -1744,7 +1744,7 @@ test('generate: 探索模型明确选零条时归还名额，无有效编号时�
   assert.deepEqual(retry.digest.items.filter((item) => item.explore).map((item) => item.title), [titles[3]]);
 });
 
-test('generate: 并行准备正文，最多同时写三条摘要，一条失败后继续处理队列', async (t) => {
+test('generate: 并行准备正文，摘要并发上限生效，一条失败后继续处理队列', async (t) => {
   const source = smallConfig().sources[0];
   const bodies = Promise.withResolvers();
   const summaries = Promise.withResolvers();
@@ -1783,7 +1783,7 @@ test('generate: 并行准备正文，最多同时写三条摘要，一条失败�
   try {
     await t.waitFor(() => assert.equal(articleRequests, 6), { interval: 5 });
     bodies.resolve();
-    await t.waitFor(() => assert.equal(activeModels, 3), { interval: 5 });
+    await t.waitFor(() => assert.equal(activeModels, 5), { interval: 5 });
     assert.equal(articleRequests, 6);
   } finally {
     bodies.resolve();
@@ -1791,7 +1791,7 @@ test('generate: 并行准备正文，最多同时写三条摘要，一条失败�
     await work;
   }
   const { digest } = await work;
-  assert.equal(peakModels, 3);
+  assert.equal(peakModels, 5);
   assert.equal(summaryRequests, 8);
   assert.equal(digest.totals.summarized, 7);
   assert.ok(digest.errors.some((line) => line.includes('单条摘要生成失败')));

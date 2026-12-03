@@ -108,6 +108,8 @@ window.__ModuleLoader__.load({
       candidatesLabel: '候选上限',
       candidatesHint: '每天送进模型筛选的候选数',
       itemsLabel: '保留上限',
+      fastEffortLabel: '批量调用推理档',
+      fastEffortHint: '筛选/摘要/探索用的推理档。低档快很多，也更容易在时间预算内跑完。',
       maxAgeLabel: '时效窗口（天）',
       maxAgeHint: '发布超过这么多天的条目不进简报；0 = 不限制。默认 3。',
       repeatLabel: '重复窗口（天）',
@@ -1992,6 +1994,19 @@ function SourceRow(props) {
                   patch({ maxItems: raw === '' ? 25 : Number(raw) })
                 },
               }),
+            ),
+            h(Field, { label: T.fastEffortLabel, hint: T.fastEffortHint },
+              h('select', {
+                className: 'rssnews_set_input',
+                value: draft.fastEffort || 'low',
+                onChange: (e) => patch({ fastEffort: e.target.value }),
+              },
+                h('option', { value: 'default' }, 'default（跟随宿主）'),
+                h('option', { value: 'minimal' }, 'minimal'),
+                h('option', { value: 'low' }, 'low（推荐）'),
+                h('option', { value: 'medium' }, 'medium'),
+                h('option', { value: 'high' }, 'high'),
+              ),
             ),
             h(Field, { label: T.maxAgeLabel, hint: T.maxAgeHint },
               h('input', {

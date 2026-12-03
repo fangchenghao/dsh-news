@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.15.4';
+export const CODE_VERSION = '0.15.5';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -89,7 +89,7 @@ const CATEGORY_ORDER = [
 const FILTER_CATEGORIES = ['模型与评测', 'Agent 与工程', '开源与生态', '产品与商业', '安全与治理', '其他'];
 
 const FETCH_CONCURRENCY = 6;
-const SUMMARY_CONCURRENCY = 3;
+const SUMMARY_CONCURRENCY = 5;
 const FETCH_TIMEOUT_MS = 20_000;
 /** 读原文正文用的超时（比抓 feed 短，失败就算了）。 */
 const ARTICLE_TIMEOUT_MS = 12_000;
@@ -98,7 +98,7 @@ const ARTICLE_MAX_CHARS = 2_600;
 const ARXIV_ABSTRACT_MAX_CHARS = 1_600;
 const FILTER_TIMEOUT_MS = 180_000;
 const SUMMARY_TIMEOUT_MS = 110_000;
-const GENERATION_BUDGET_MS = 9 * 60 * 1000;
+const GENERATION_BUDGET_MS = 20 * 60 * 1000;
 const RETRY_DELAY_MS = 500;
 const MAX_BODY_BYTES = 256 * 1024;
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -2318,6 +2318,8 @@ export function defaultConfig() {
     announceToAgent: true,
     maxCandidates: 80,
     maxItems: 25,
+    // 批量调用（筛选/摘要/探索）用的推理档：低档快很多，且这些任务不需要深思考
+    fastEffort: 'low',
     // 超过这个天数的一律不进候选（0 = 不限制）；防止 2025 年的老帖混进今天的简报
     maxAgeDays: 3,
     // 最近几天已经推过的条目不再重复推（0 = 不限制）
@@ -2374,6 +2376,9 @@ export function coerceConfig(raw) {
   if (Number.isInteger(raw.maxCandidates)) config.maxCandidates = clamp(raw.maxCandidates, 1, 500);
   if (Number.isInteger(raw.maxItems)) config.maxItems = clamp(raw.maxItems, 1, 200);
   if (Number.isFinite(raw.exploreRatio)) config.exploreRatio = clamp(Number(raw.exploreRatio), 0, 0.5);
+  if (typeof raw.fastEffort === 'string' && /^(default|minimal|low|medium|high|xhigh|max)$/i.test(raw.fastEffort.trim())) {
+    config.fastEffort = raw.fastEffort.trim().toLowerCase();
+  }
   if (Number.isInteger(raw.maxAgeDays)) config.maxAgeDays = clamp(raw.maxAgeDays, 0, 30);
   if (Number.isInteger(raw.repeatWindowDays)) config.repeatWindowDays = clamp(raw.repeatWindowDays, 0, 60);
   if (typeof raw.proxy === 'string') {
@@ -2510,6 +2515,13 @@ export function applyConfigPatch(base, patch) {
   if ('dailyTime' in patch) config.dailyTime = requireHm(patch.dailyTime);
   if ('maxCandidates' in patch) config.maxCandidates = requireInteger(patch.maxCandidates, 'maxCandidates', 1, 500);
   if ('maxItems' in patch) config.maxItems = requireInteger(patch.maxItems, 'maxItems', 1, 200);
+  if ('fastEffort' in patch) {
+    const value = String(patch.fastEffort ?? '').trim().toLowerCase();
+    if (!/^(default|minimal|low|medium|high|xhigh|max)$/.test(value)) {
+      throw new ConfigError('fastEffort 只能是 default / minimal / low / medium / high / xhigh / max');
+    }
+    config.fastEffort = value;
+  }
   if ('maxAgeDays' in patch) config.maxAgeDays = requireInteger(patch.maxAgeDays, 'maxAgeDays', 0, 30);
   if ('repeatWindowDays' in patch) config.repeatWindowDays = requireInteger(patch.repeatWindowDays, 'repeatWindowDays', 0, 60);
   if ('exploreRatio' in patch) {
@@ -3005,7 +3017,17 @@ export function createRuntime(options = {}) {
     return resolveModelRoute(config, agentSelection, settingsValue);
   }
 
-  async function callModel({ route, system, prompt, maxTokens, temperature, timeoutMs, label }) {
+  // 某些 provider 不接受显式 effort；首次失败后记住，后续直接走默认
+  let effortRejected = false;
+
+  /** 批量调用（筛选/摘要/探索）默认用低推理档：这些任务不需要深思考，但要快。 */
+  function batchEffort(config) {
+    const raw = String(config?.fastEffort ?? 'low').trim().toLowerCase();
+    if (!raw || raw === 'default' || raw === 'inherit') return undefined;
+    return ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(raw) ? raw : 'low';
+  }
+
+  async function callModel({ route, system, prompt, maxTokens, temperature, timeoutMs, label, effort }) {
     const llm = llmService();
     if (!llm || typeof llm.stream !== 'function') throw new Error('宿主没有可用的 llm 服务（llm.stream 不可用）');
 
@@ -3021,6 +3043,7 @@ export function createRuntime(options = {}) {
         messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
         maxTokens,
         temperature,
+        ...(effort && !effortRejected ? { reasoningEffort: effort } : {}),
         signal: controller.signal,
       });
       for await (const chunk of stream) {
@@ -3051,8 +3074,17 @@ export function createRuntime(options = {}) {
     try {
       await Promise.race([consume(), timeout]);
     } catch (error) {
-      if (controller.signal.aborted) throw controller.signal.reason;
-      throw new Error(`${label}调用失败：${messageOf(error)}`);
+      clearTimeout(timer);
+      const failure = controller.signal.aborted ? controller.signal.reason : error;
+      const message = messageOf(failure);
+      if (effort && !effortRejected && /effort|reasoning|unsupported/i.test(message)) {
+        // 这个模型不接受显式推理档：记住并退回默认，不重跑整个流程
+        effortRejected = true;
+        log.warn(`模型不接受推理档 ${effort}，改用宿主默认：${message}`);
+        return await callModel({ route, system, prompt, maxTokens, temperature, timeoutMs, label });
+      }
+      if (controller.signal.aborted) throw failure;
+      throw new Error(`${label}调用失败：${message}`);
     } finally {
       clearTimeout(timer);
     }
@@ -3076,6 +3108,7 @@ export function createRuntime(options = {}) {
       const { system, prompt } = buildFilterPrompt(config, list, taste);
       const text = await callModel({
         route,
+        effort: batchEffort(config),
         system,
         prompt,
         maxTokens: maxTokensFor(list),
@@ -3476,9 +3509,10 @@ export function createRuntime(options = {}) {
       const { system, prompt } = buildExplorePrompt(gated, Math.min(count, gated.length));
       const text = await callModel({
         route, system, prompt,
-        maxTokens: 800,
+        effort: batchEffort(await loadConfig()),
+        maxTokens: 1_600,
         temperature: 0.5,
-        timeoutMs: 60_000,
+        timeoutMs: 90_000,
         label: '探索位挑选',
       });
       const picked = readExplorationChoices(text, gated, Math.min(count, gated.length));
@@ -3572,6 +3606,7 @@ export function createRuntime(options = {}) {
     const withModelSlot = limitConcurrency(SUMMARY_CONCURRENCY);
     const ask = (item, body, compact = false) => callModel({
       route,
+      effort: batchEffort(config),
       ...buildSummaryPrompt({ ...item, body, compact }),
       maxTokens: compact ? 900 : 2_400,
       temperature: 0.3,
