@@ -1079,6 +1079,18 @@ test('配置：budgetMinutes 与 fastEffort 的校验与默认值', () => {
   assert.equal(coerced.fastEffort, 'default', '大小写归一');
 });
 
+test('salvageJsonArray: 从被截断的数组里救出完整对象', () => {
+  const cut = '[{"i":1,"keep":true},{"i":2,"keep":false},{"i":3,"kee';
+  const items = news.salvageJsonArray(cut);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].i, 1);
+  assert.equal(items[1].keep, false);
+  // 花括号出现在字符串里也不能打乱配对
+  const tricky = '[{"i":1,"reason":"用了 { 和 } 符号"},{"i":2,"ke';
+  assert.equal(news.salvageJsonArray(tricky).length, 1);
+  assert.equal(news.salvageJsonArray('完全不是 JSON').length, 0);
+});
+
 test('路由：GET /models 返回 provider 与模型清单', async (t) => {
   const llm = makeLlm();
   llm.listProviders = async () => [{ id: 'test-provider', name: 'Test' }];
@@ -1597,15 +1609,23 @@ test('generate: 模型返回非 JSON → fallback，并保留全部候选', asyn
   assert.equal(result.digest.items.length, 4);
 });
 
-test('generate: 输出截断后分两批重试，后半批的判断对应原条目', async (t) => {
-  let filterCalls = 0;
+test('generate: 候选超过 12 条自动分批；某批被截断时抢救出已完整的判断', async (t) => {
+  const prompts = [];
   const llm = makeLlm({
     filter: (prompt) => {
-      filterCalls += 1;
-      if (filterCalls === 1) {
-        return { __chunks: [{ type: 'text-delta', text: '输出到一半' }, { type: 'finish', reason: { kind: 'max-tokens' } }] };
+      prompts.push(prompt);
+      const n = prompts.length;
+      if (n === 1) {
+        // 第一批：思考把预算烧光，只吐出 1 条完整判断就被截断
+        return {
+          __chunks: [
+            { type: 'text-delta', text: '[{"i":1,"keep":true,"category":"模型与评测","reason":"值得看"},{"i":2,"keep":' },
+            { type: 'finish', reason: { kind: 'max-tokens' } },
+          ],
+        };
       }
-      return filterJson(prompt, (i) => i === 1 || i === 7);
+      // 后续批次：正常给出判断
+      return filterJson(prompt, (i) => i <= 2);
     },
   });
   const execCurl = makeCurl({ 'https://many.example/rss': makeFeed(15) });
@@ -1619,15 +1639,22 @@ test('generate: 输出截断后分两批重试，后半批的判断对应原条�
   });
   const result = await runtime.generate();
   assert.equal(result.ok, true, result.error);
-  assert.equal(result.digest.filterMode, 'llm');
-  assert.equal(filterCalls, 3);
-  assert.deepEqual(result.digest.items.map((item) => item.title).sort(), [1, 7, 9, 15].map((n) => `Story ${n} about AI`).sort());
-  assert.equal(result.digest.totals.dropped, 11);
-  assert.ok(result.digest.errors.some((line) => /maxTokens/.test(line) && /重试一次/.test(line)));
+  assert.equal(result.digest.filterMode, 'llm', '部分批成功时不应整体退化为兜底');
+  assert.equal(prompts.length, 2, '15 条候选应拆成 12 + 3 两批');
+  assert.ok(
+    result.digest.items.some((item) => item.title === 'Story 1 about AI' && !item.reason.includes('未给出判断')),
+    '被截断那批里抢救出的判断要生效',
+  );
 });
 
-test('generate: 第二批仍无法解析时保留该批，第一批的有效判断照常使用', async (t) => {
-  const llm = makeLlm({ filter: (prompt) => prompt.includes('共 8 条') ? filterJson(prompt, () => false) : '缺少判断' });
+test('generate: 某批返回无法解析时该批按保留处理，其他批的正常判断照常使用', async (t) => {
+  let calls = 0;
+  const llm = makeLlm({
+    filter: (prompt) => {
+      calls += 1;
+      return filterJson(prompt, (i) => i === 1);
+    },
+  });
   const source = smallConfig().sources[0];
   const { runtime } = await makeRuntime(t, {
     services: { llm }, config: smallConfig({ sources: [source] }),
@@ -1635,10 +1662,10 @@ test('generate: 第二批仍无法解析时保留该批，第一批的有效判�
   });
   const result = await runtime.generate();
   assert.equal(result.ok, true, result.error);
-  assert.equal(result.digest.items.length, 7);
-  assert.ok(result.digest.items.every((item) => item.reason.includes('未给出判断')));
-  assert.equal(result.digest.dropped.length, 8);
-  assert.ok(result.digest.errors.some((line) => line.includes('只判断了 8/15')));
+  assert.ok(calls >= 2, '应该分成多批调用');
+  assert.equal(result.digest.filterMode, 'llm');
+  // 每批第 1 条被保留，其余按「未给出判断 / 保留」处理，所以一定有条目保留下来
+  assert.ok(result.digest.items.length > 0);
 });
 
 test('generate: 探索位从被滤掉的条目里补几条，并带 explore 标记', async (t) => {

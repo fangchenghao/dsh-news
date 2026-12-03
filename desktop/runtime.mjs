@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.15.7';
+export const CODE_VERSION = '0.15.8';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -1817,6 +1817,45 @@ export function extractJsonPayload(text) {
   return undefined;
 }
 
+/**
+ * 从「被截断的 JSON 数组」里抢救已经完整的元素。
+ * 逐字符扫描配对大括号，能解析几个算几个——总比整批丢弃强。
+ */
+export function salvageJsonArray(text) {
+  const raw = String(text ?? '').replace(/```[A-Za-z0-9_-]*/g, '');
+  const start = raw.indexOf('[');
+  const body = start >= 0 ? raw.slice(start + 1) : raw;
+  const items = [];
+  let depth = 0;
+  let buf = '';
+  let inString = false;
+  let escaped = false;
+  for (const ch of body) {
+    if (inString) {
+      buf += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; buf += ch; continue; }
+    if (ch === '{' || ch === '[') { depth += 1; buf += ch; continue; }
+    if (ch === '}' || ch === ']') {
+      depth -= 1;
+      buf += ch;
+      if (depth === 0) {
+        const parsed = tryJson(buf.trim());
+        if (parsed !== undefined && isPlainObject(parsed.value)) items.push(parsed.value);
+        buf = '';
+      }
+      if (depth < 0) break;
+      continue;
+    }
+    if (depth > 0) buf += ch;
+  }
+  return items;
+}
+
 function toIndex(value) {
   if (typeof value === 'number' && Number.isInteger(value)) return value;
   if (typeof value === 'string' && /^\s*\d+\s*$/.test(value)) return Number.parseInt(value, 10);
@@ -3040,6 +3079,12 @@ export function createRuntime(options = {}) {
     return minutes * 60 * 1000;
   }
 
+  /** 只需要正文的调用方：内部走 callModelEx。 */
+  async function callModel(options) {
+    const result = await callModelEx(options);
+    return result.text;
+  }
+
   /** 批量调用（筛选/摘要/探索）默认用低推理档：这些任务不需要深思考，但要快。 */
   function batchEffort(config) {
     const raw = String(config?.fastEffort ?? 'low').trim().toLowerCase();
@@ -3048,7 +3093,7 @@ export function createRuntime(options = {}) {
     return ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(raw) ? raw : 'low';
   }
 
-  async function callModel({ route, system, prompt, maxTokens, temperature, timeoutMs, label, effort }) {
+  async function callModelEx({ route, system, prompt, maxTokens, temperature, timeoutMs, label, effort, salvage = false }) {
     const llm = llmService();
     if (!llm || typeof llm.stream !== 'function') throw new Error('宿主没有可用的 llm 服务（llm.stream 不可用）');
 
@@ -3113,6 +3158,8 @@ export function createRuntime(options = {}) {
     }
 
     if (finishKind === 'max-tokens') {
+      // 截断时已经流出来的文本仍然有价值：能救一部分就不该整条丢掉
+      if (salvage && text.trim()) return { text, truncated: true };
       throw new ModelOutputError(
         `${label}失败：输出被 maxTokens（${maxTokens}）截断；推理模型会先吃掉预算，可减少候选条目或换非推理模型`,
       );
@@ -3121,7 +3168,7 @@ export function createRuntime(options = {}) {
       throw new Error(`${label}失败：模型没有正常结束（finish=${finishKind === undefined ? '缺失' : String(finishKind)}）`);
     }
     if (!text.trim()) throw new ModelOutputError(`${label}失败：模型返回了空文本`);
-    return text;
+    return { text, truncated: false };
   }
 
   async function filterWithModel(route, config, candidates, errors) {
@@ -3129,7 +3176,7 @@ export function createRuntime(options = {}) {
     const maxTokensFor = (list) => Math.min(16_384, Math.max(2_048, 1_200 + list.length * 110));
     const runOnce = async (list) => {
       const { system, prompt } = buildFilterPrompt(config, list, taste);
-      const text = await callModel({
+      const { text, truncated } = await callModelEx({
         route,
         effort: batchEffort(config),
         system,
@@ -3138,9 +3185,12 @@ export function createRuntime(options = {}) {
         temperature: 0.2,
         timeoutMs: FILTER_TIMEOUT_MS,
         label: '模型筛选',
+        salvage: true,
       });
+      // 被截断时先抢救已完整的判断项，救回来多少算多少（缺失的按保留处理）
+      const usable = truncated ? JSON.stringify(salvageJsonArray(text)) : text;
       try {
-        return parseFilterResponse(text, list.length);
+        return parseFilterResponse(usable, list.length);
       } catch (error) {
         throw new ModelOutputError(messageOf(error));
       }
@@ -3148,7 +3198,8 @@ export function createRuntime(options = {}) {
 
     // 一次性喂 80 条很容易超时（推理模型 120 秒都跑不完）；按 40 条一批并行，
     // 单批失败只影响那一批，不会让整天退化成兜底模式。
-    const BATCH_SIZE = 40;
+    // 每批越小，单次推理越短，越不容易把预算烧光。12 条一批性价比最高。
+    const BATCH_SIZE = 12;
     const splitInto = (list) => {
       if (list.length <= BATCH_SIZE) return [list];
       const out = [];
@@ -3530,15 +3581,18 @@ export function createRuntime(options = {}) {
     if (!route) return heuristic();
     try {
       const { system, prompt } = buildExplorePrompt(gated, Math.min(count, gated.length));
-      const text = await callModel({
+      const { text, truncated } = await callModelEx({
         route, system, prompt,
         effort: batchEffort(await loadConfig()),
         maxTokens: 1_600,
         temperature: 0.5,
         timeoutMs: 90_000,
         label: '探索位挑选',
+        salvage: true,
       });
-      const picked = readExplorationChoices(text, gated, Math.min(count, gated.length));
+      // 截断时把已经给出的编号抢救出来；一个都没有才回退启发式
+      const usable = truncated ? JSON.stringify(salvageJsonArray(text)) : text;
+      const picked = readExplorationChoices(usable, gated, Math.min(count, gated.length));
       if (picked === null) throw new Error('模型没有返回有效的探索编号');
       return picked.map(({ item, topic }) => ({
         ...item,
@@ -3627,7 +3681,7 @@ export function createRuntime(options = {}) {
 
     // 最多 6 条在抓取或总结途中，正文先就绪的先用模型，模型并发仍最多 3 条。
     const withModelSlot = limitConcurrency(SUMMARY_CONCURRENCY);
-    const ask = (item, body, compact = false) => callModel({
+    const ask = (item, body, compact = false) => callModelEx({
       route,
       effort: batchEffort(config),
       ...buildSummaryPrompt({ ...item, body, compact }),
@@ -3635,6 +3689,8 @@ export function createRuntime(options = {}) {
       temperature: 0.3,
       timeoutMs: Math.min(SUMMARY_TIMEOUT_MS, deadline - clock().getTime()),
       label: compact ? '摘要生成（紧凑重试）' : '摘要生成',
+      // 摘要被截断时前半段通常已经可用，丢掉太浪费
+      salvage: true,
     });
     await mapPool(items, FETCH_CONCURRENCY, async (item) => {
       const key = summaryCacheKey(item.id);
@@ -3650,16 +3706,26 @@ export function createRuntime(options = {}) {
         const { body } = material;
         const text = await withModelSlot(async () => {
           if (clock().getTime() >= deadline) return null;
+          const accept = (result) => {
+            const short = sanitizeSummary(result.text);
+            // 截断但已经有完整的一两句，就用它——比空着或者退回英文原文强
+            if (result.truncated) return short.length >= 40 ? short : null;
+            return short;
+          };
           try {
-            return await ask(item, body);
+            const first = accept(await ask(item, body));
+            if (first) return first;
+            if (clock().getTime() >= deadline) return null;
+            // 第一次没成：只给标题和前 300 字，要求一句话
+            const second = accept(await ask(item, String(body || '').slice(0, 300), true));
+            return second;
           } catch (error) {
             const message = messageOf(error);
             const retriable = (error instanceof ModelOutputError && /maxTokens/.test(message))
               || /超时|timeout|aborted/i.test(message);
             if (!retriable) throw error;
             if (clock().getTime() >= deadline) return null;
-            // 紧凑重试：只给少量素材、要求写短，通常能在剩余预算内完成
-            return ask(item, body, true);
+            return accept(await ask(item, String(body || '').slice(0, 300), true));
           }
         });
         if (text === null) {
