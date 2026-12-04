@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.18.0';
+export const CODE_VERSION = '0.18.1';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -2443,10 +2443,11 @@ export function defaultConfig() {
       // 人物追踪：Tibo 是 Codex 团队里负责公布重置的人，消息先出现在 X，
       // 但大量网站/用户会转发。这类查询放开域名，代价是要求正文提到他本人。
       openQueries: [
+        'codex 额度 重置 Tibo',
+        'codex 额度重置 今天',
         'Tibo Codex 重置',
         'Tibo Codex reset limit',
         'Tibo Sottiaux Codex 额度',
-        '"Tibo" codex usage limit reset',
       ],
       openRequire: ['tibo'],
       maxResults: 6,
@@ -3858,12 +3859,20 @@ export function createRuntime(options = {}) {
             continue;
           }
           if (requireWords) {
-            const haystack = `${source.title || ''} ${source.snippet || ''} ${source.summary || ''}`.toLowerCase();
-            if (!requireWords.some((word) => haystack.includes(word))) {
-              dropped += 1;
+            const head = `${source.title || ''} ${source.snippet || ''} ${source.summary || ''}`.toLowerCase();
+            const hit = requireWords.some((word) => head.includes(word));
+            if (hit) {
+              add({ ...source, repost: true });
               continue;
             }
-            add({ ...source, repost: true });
+            // 标题里没有不代表正文没有：论坛帖常见「codex 额度今天重置」标题 + 正文引用 Tibo
+            const body = await readArticleBody(source.url, config).catch(() => '');
+            const bodyHit = body && requireWords.some((word) => body.toLowerCase().includes(word));
+            if (bodyHit) {
+              add({ ...source, repost: true });
+              continue;
+            }
+            dropped += 1;
             continue;
           }
           add(source);
@@ -3897,12 +3906,24 @@ export function createRuntime(options = {}) {
     const base = {
       checkedAt: clock().toISOString(),
       topic: String(watch.topic ?? 'OpenAI Codex 额度重置'),
-      queries,
+      queries: allQueries,
       sources: sources.slice(0, 8),
+      // 检索阶段一共丢弃了多少条（白名单外 / 没提到目标人物）
+      dropped,
       verdict: null,
     };
     if (sources.length === 0) {
-      errors.push('额度监控：没有搜到任何结果');
+      errors.push(`额度监控：没有可信来源（丢弃 ${dropped} 条不相关结果），因此无法判断今天有没有重置消息`);
+      base.verdict = {
+        announced: false,
+        resetAt: '',
+        resetCards: false,
+        official: false,
+        confidence: 'none',
+        summary: '本次没有检索到可信来源，不能据此判断「没有重置消息」。',
+        evidence: [],
+        noSources: true,
+      };
       return base;
     }
     if (!route) return base;

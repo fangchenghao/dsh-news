@@ -793,3 +793,23 @@ Tibo Codex 重置 / Tibo Codex reset limit / Tibo Sottiaux Codex 额度 / "Tibo"
 `official` 仍记 false，但 summary 里要注明「转述自 Tibo」。
 
 日志会记录两类丢弃数量，便于判断是「确实没消息」还是「查询写坏了」。
+
+## 36. 漏检：标题不含 Tibo 的转发帖（0.18.1）
+
+用户拿出证据：`cocoloop.cn/t/topic/27308`「codex 额度今天重置，你蹬完了嘛？」正文引用了 Tibo 的原话
+（「明天，我们会再次重置。只会说会在 EOD 之前」）。而监控说「今日无官方公告」。
+
+两处漏检：
+
+1. **白名单把它挡掉了**——`cocoloop.cn` 不在 `domains` 里；
+2. **人物追踪只看标题/摘要快照**——标题里没有 Tibo，`requireWords` 直接判失败，根本没读正文。
+
+修法：
+
+- `openQueries` 命中不了标题时，**抓正文再判断**（复用 `readArticleBody`），正文里出现 `tibo` 就算命中，
+  标记 `repost: true`。这样「标题是中文讨论、正文引用 Tibo」的典型论坛帖能被捞回来。
+- 默认查询补了中文口径：`codex 额度 重置 Tibo`、`codex 额度重置 今天`。
+- **区分「没查到」与「查了没有」**：没有可信来源时写入
+  `verdict = { announced:false, confidence:'none', noSources:true, summary:'本次没有检索到可信来源…' }`，
+  面板徽标显示「未找到可信来源」而不是「今日无官方公告」；`digest.quota.dropped` 记录丢弃条数，
+  便于判断是查询坏了还是确实没消息。

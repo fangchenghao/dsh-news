@@ -1006,7 +1006,9 @@ function QuotaWatch(props) {
     h('div', { className: 'rssnews_quotaHead' },
       h('span', { className: 'rssnews_quotaTopic' }, quota.topic || '额度监控'),
       h('span', { className: 'rssnews_quotaBadge' + (v.announced ? ' is-hot' : '') },
-        v.announced ? (v.resetAt || '已预告重置') : '今日无官方公告'),
+        v.noSources
+          ? '未找到可信来源'
+          : (v.announced ? (v.resetAt || '已预告重置') : '今日无官方公告')),
       v.resetCards ? h('span', { className: 'rssnews_quotaBadge is-hot' }, '有重置卡') : null
     ),
     v.summary ? h('div', { className: 'rssnews_quotaBody' }, v.summary) : null,

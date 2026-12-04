@@ -1248,6 +1248,56 @@ test('额度监控：判读被截断时减少来源重试，重试预算仍是 2
   assert.equal(result.digest.quota.verdict.announced, true);
 });
 
+test('额度监控：标题没提 Tibo 但正文提了，也算命中转发', async (t) => {
+  const web = {
+    search: async ({ query }) => (
+      query.includes('Tibo')
+        ? { sources: [{ url: 'https://bbs.example/t/27308', title: 'codex 额度今天重置，你蹬完了嘛？', snippet: '' }], truncated: false }
+        : { sources: [], truncated: false }
+    ),
+  };
+  const articleHtml = '<article><p>' + 'Tibo：传播花了更长一段时间，但已经全部完成。明天我们会再次重置。'.repeat(6) + '</p></article>';
+  const llm = makeLlm({
+    filter: (prompt) => (String(prompt).includes('重置')
+      ? JSON.stringify({ announced: true, resetAt: 'EOD 之前', resetCards: false, official: false, confidence: 'medium', summary: '转述自 Tibo：明天会再次重置，时间在 EOD 之前', evidence: [] })
+      : filterJson(prompt, () => true)),
+  });
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, {
+    services: { llm, web },
+    execCurl: (url) => {
+      if (url === source.url) return Promise.resolve({ ok: true, status: 200, body: makeFeed(2), error: '' });
+      if (url === 'https://bbs.example/t/27308') return Promise.resolve({ ok: true, status: 200, body: articleHtml, error: '' });
+      return Promise.resolve({ ok: false, status: 404, body: '', error: 'HTTP 404' });
+    },
+    config: smallConfig({ sources: [source], maxItems: 2 }),
+  });
+  const result = await runtime.generate();
+  assert.equal(result.ok, true, result.error);
+  assert.ok(
+    result.digest.quota.sources.some((s) => s.url === 'https://bbs.example/t/27308'),
+    '正文提到 Tibo 的站外帖子应被保留',
+  );
+  assert.equal(result.digest.quota.verdict.announced, true);
+});
+
+test('额度监控：没有可信来源时明确标 noSources，而不是当作「没有公告」', async (t) => {
+  const web = { search: async () => ({ sources: [], truncated: false }) };
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, {
+    services: { llm: makeLlm(), web },
+    execCurl: (url) => (url === source.url
+      ? Promise.resolve({ ok: true, status: 200, body: makeFeed(2), error: '' })
+      : Promise.resolve({ ok: false, status: 404, body: '', error: 'HTTP 404' })),
+    config: smallConfig({ sources: [source], maxItems: 2 }),
+  });
+  const result = await runtime.generate();
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.digest.quota.verdict.noSources, true);
+  assert.equal(result.digest.quota.verdict.confidence, 'none');
+  assert.ok(result.digest.errors.some((line) => /没有可信来源/.test(line)));
+});
+
 test('额度监控：白名单外的结果被丢弃，人物查询只留提到 Tibo 的转发', async (t) => {
   const seenPrompts = [];
   const llm = makeLlm({
