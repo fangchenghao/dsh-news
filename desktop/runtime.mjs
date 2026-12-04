@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.17.1';
+export const CODE_VERSION = '0.17.2';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -1594,7 +1594,7 @@ export function buildExplorePrompt(pool, count) {
     '3. 这几条之间主题要尽量分散（不要挑同一个话题的多个侧面）；',
     '4. 优先挑用户画像里没出现过的方面（例如他常看模型发布，就挑安全治理、硬件、科研这类）。',
     '',
-    '只输出 JSON 数组，元素形如 {"i": 3, "topic": "安全治理"}，不要任何解释。',
+    '只输出紧凑 JSON 数组（不加空格、不换行），元素形如 {"i":3,"topic":"安全治理"}，不要任何解释。',
     `一共挑 ${count} 条；不足 ${count} 条就少挑，宁缺勿滥。`,
   ].join('\n');
   const lines = [`【候选（共 ${list.length} 条）】`];
@@ -1732,7 +1732,7 @@ export function buildFilterPrompt(config, candidates, tasteProfile) {
     '你的任务：逐条判断它是否值得进入今天的简报。',
     '',
     '输出要求（严格遵守）：',
-    '1. 只输出一个 JSON 数组，不要代码块围栏，不要任何前后解释。',
+    '1. 只输出一个 JSON 数组，不要代码块围栏，不要任何前后解释；用紧凑写法（不加空格、不换行），减少输出长度。',
     '2. 每个元素形如 {"i": 1, "keep": true, "category": "模型与评测", "reason": "一句话理由"}。',
     '3. i 必须和候选条目前的序号一致（从 1 开始），并且必须覆盖全部候选条目，一条都不能漏。',
     `4. category 只能取：${FILTER_CATEGORIES.join(' / ')}。`,
@@ -3818,18 +3818,28 @@ export function createRuntime(options = {}) {
     if (!route) return base;
 
     try {
-      const { system, prompt } = buildQuotaPrompt(base.topic, sources, today());
-      const { text } = await callModelEx({
-        route,
-        system,
-        prompt,
-        effort: batchEffort(config),
-        maxTokens: 1_200,
-        temperature: 0.2,
-        timeoutMs: 90_000,
-        label: '额度监控判读',
-      });
-      base.verdict = parseQuotaVerdict(text, sources);
+      const look = async (list) => {
+        const built = buildQuotaPrompt(base.topic, list, today());
+        const { text } = await callModelEx({
+          route,
+          system: built.system,
+          prompt: built.prompt,
+          effort: batchEffort(config),
+          maxTokens: 2_400,
+          temperature: 0.2,
+          timeoutMs: 90_000,
+          label: '额度监控判读',
+        });
+        return parseQuotaVerdict(text, list);
+      };
+      try {
+        base.verdict = await look(sources);
+      } catch (error) {
+        // 截断就减少来源重试一次：素材少一半，推理自然短，不需要降低结论标准
+        if (!/maxTokens|截断/.test(messageOf(error)) || sources.length <= 3) throw error;
+        errors.push(`额度监控判读被截断，来源减到 3 条后重试`);
+        base.verdict = await look(sources.slice(0, 3));
+      }
     } catch (error) {
       errors.push(`额度监控判读失败：${messageOf(error)}`);
     }

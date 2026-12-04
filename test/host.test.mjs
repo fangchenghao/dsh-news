@@ -1212,6 +1212,42 @@ test('额度监控：宿主搜索失败时走 Google News 兜底，且错误只�
   assert.ok(result.digest.quota.sources.length >= 1);
 });
 
+test('额度监控：判读被截断时减少来源重试，重试预算仍是 2400', async (t) => {
+  let quotaCalls = 0;
+  const tokens = [];
+  const llm = makeLlm();
+  const baseStream = llm.stream.bind(llm);
+  llm.stream = (request) => {
+    if (String(request.system || '').includes('重置')) {
+      quotaCalls += 1;
+      tokens.push(request.maxTokens);
+      if (quotaCalls === 1) {
+        return (async function* truncated() {
+          yield { type: 'text-delta', text: '{"announced": true, "resetAt"' };
+          yield { type: 'finish', reason: { kind: 'max-tokens' } };
+        })();
+      }
+      return (async function* ok() {
+        yield { type: 'text-delta', text: '{"announced":true,"resetAt":"12-05","resetCards":false,"official":true,"confidence":"high","summary":"已预告","evidence":[]}' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    }
+    return baseStream(request);
+  };
+  const web = { search: async () => ({ sources: Array.from({ length: 8 }, (_, i) => ({ url: 'https://x/' + i, title: 't' + i })), truncated: false }) };
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, {
+    services: { llm, web },
+    execCurl: makeCurl({ [source.url]: makeFeed(2) }),
+    config: smallConfig({ sources: [source], maxItems: 2 }),
+  });
+  const result = await runtime.generate();
+  assert.equal(result.ok, true, result.error);
+  assert.equal(quotaCalls, 2, '应当重试一次');
+  assert.ok(tokens.every((t) => t === 2_400), '重试不降低输出预算');
+  assert.equal(result.digest.quota.verdict.announced, true);
+});
+
 test('额度监控：关掉时不去检索，也没有 quota 字段', async (t) => {
   let called = 0;
   const web = { search: async () => { called += 1; return { sources: [], truncated: false }; } };
