@@ -1147,6 +1147,52 @@ test('generate: 某阶段单独配模型时，该阶段调用使用该模型', a
   assert.ok(seen.some((call) => call.model === 'test-model'), '其余阶段仍用主模型');
 });
 
+test('额度监控：检索 + 判读，结果写进 digest.quota', async (t) => {
+  const llm = makeLlm({
+    filter: (prompt) => (prompt.includes('额度')
+      ? JSON.stringify({
+        announced: true, resetAt: '12-05 08:00', resetCards: true, official: true,
+        confidence: 'high', summary: '官方公告说明天早上重置，并给了一张重置卡。',
+        evidence: [{ url: 'https://help.openai.com/a', note: '官方公告' }],
+      })
+      : filterJson(prompt, () => true)),
+  });
+  const web = {
+    search: async ({ query }) => ({
+      sources: [{ url: 'https://help.openai.com/a', title: 'Codex 额度重置公告', snippet: '明天 08:00 重置', publishedAt: '2026-12-04' }],
+      truncated: false,
+    }),
+  };
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, {
+    services: { llm, web },
+    execCurl: makeCurl({ [source.url]: makeFeed(2) }),
+    config: smallConfig({ sources: [source], maxItems: 2 }),
+  });
+  const result = await runtime.generate();
+  assert.equal(result.ok, true, result.error);
+  assert.ok(result.digest.quota, '应该有额度监控结果');
+  assert.equal(result.digest.quota.verdict.announced, true);
+  assert.equal(result.digest.quota.verdict.resetAt, '12-05 08:00');
+  assert.equal(result.digest.quota.verdict.resetCards, true);
+  assert.match(result.digest.markdown, /额度重置/);
+});
+
+test('额度监控：关掉时不去检索，也没有 quota 字段', async (t) => {
+  let called = 0;
+  const web = { search: async () => { called += 1; return { sources: [], truncated: false }; } };
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, {
+    services: { llm: makeLlm(), web },
+    execCurl: makeCurl({ [source.url]: makeFeed(2) }),
+    config: smallConfig({ sources: [source], quotaWatch: { enabled: false } }),
+  });
+  const result = await runtime.generate();
+  assert.equal(result.ok, true, result.error);
+  assert.equal(called, 0);
+  assert.equal(result.digest.quota, undefined);
+});
+
 test('路由：GET /models 返回 provider 与模型清单', async (t) => {
   const llm = makeLlm();
   llm.listProviders = async () => [{ id: 'test-provider', name: 'Test' }];

@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.16.2';
+export const CODE_VERSION = '0.17.0';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -1668,6 +1668,62 @@ export function filterRepeats(items, options = {}) {
   return { items: kept, dropped };
 }
 
+/**
+ * 「额度/重置」监控的判读 prompt。
+ * 目标很窄：官方今天有没有说明什么时候重置、有没有发重置卡。宁缺勿滥，没证据就说没有。
+ */
+export function buildQuotaPrompt(topic, sources, today) {
+  const system = [
+    `你在帮用户盯「${topic}」的消息。他只关心两件事：`,
+    '1. 官方**有没有预告重置时间**（具体到哪天/哪个时间点）；',
+    '2. 官方**有没有发放重置卡**（额外额度、补偿额度、活动赠送）。',
+    '',
+    '严格规则：',
+    '- 只依据下面给出的检索结果判断；没有可靠信息就回答「没有」，不要根据常识推测；',
+    '- 官方 = OpenAI 官方渠道（openai.com、help.openai.com、官方公告、官方社媒账号）；',
+    '- 第三方转述、二手讨论、传闻：只能作为「社区消息」，且必须标明不是官方；',
+    '- 每条结论都要带上它来自哪个链接。',
+    '',
+    '只输出一个 JSON 对象，不要围栏、不要解释：',
+    '{"announced": true|false, "resetAt": "具体时间或空串", "resetCards": true|false,',
+    ' "official": true|false, "confidence": "high|medium|low", "summary": "两句中文结论",',
+    ' "evidence": [{"url": "...", "note": "这条支撑了什么"}]}',
+  ].join('\n');
+  const lines = [`今天是 ${today}。`, '', '【检索结果】'];
+  sources.forEach((source, index) => {
+    lines.push(`${index + 1}. ${oneLine(source.title || source.url)}`);
+    lines.push(`   链接：${source.url}`);
+    if (source.publishedAt) lines.push(`   时间：${source.publishedAt}`);
+    if (source.snippet) lines.push(`   摘要：${truncate(oneLine(source.snippet), 200)}`);
+  });
+  return { system, prompt: lines.join('\n') };
+}
+
+/** 解析判读结果；字段缺失一律按「没有」处理，不猜。 */
+export function parseQuotaVerdict(text, sources) {
+  const payload = extractJsonPayload(text);
+  const obj = isPlainObject(payload) ? payload : {};
+  const known = new Set((Array.isArray(sources) ? sources : []).map((source) => source.url));
+  const evidence = (Array.isArray(obj.evidence) ? obj.evidence : [])
+    .map((entry) => (isPlainObject(entry)
+      ? { url: String(entry.url ?? '').trim(), note: truncate(oneLine(entry.note ?? ''), 120) }
+      : { url: String(entry ?? '').trim(), note: '' }))
+    .filter((entry) => entry.url && (known.size === 0 || known.has(entry.url)))
+    .slice(0, 6);
+  const confidence = ['high', 'medium', 'low'].includes(String(obj.confidence))
+    ? String(obj.confidence)
+    : 'low';
+  return {
+    announced: obj.announced === true,
+    resetAt: truncate(oneLine(obj.resetAt ?? ''), 80),
+    resetCards: obj.resetCards === true,
+    official: obj.official === true,
+    confidence,
+    summary: truncate(oneLine(obj.summary ?? ''), 300),
+    evidence,
+  };
+}
+
 /** 筛选用的 system + user prompt。 */
 export function buildFilterPrompt(config, candidates, tasteProfile) {
   const list = Array.isArray(candidates) ? candidates : [];
@@ -2029,6 +2085,18 @@ export function buildMarkdown(digest) {
   const sources = Array.isArray(digest?.sources) ? digest.sources : [];
 
   const lines = [`# 每日 AI 简报 · ${digest?.date ?? ''}`, ''];
+  const quota = digest?.quota;
+  if (quota && quota.verdict) {
+    const v = quota.verdict;
+    const head = v.announced
+      ? `官方已预告重置时间：${v.resetAt || '（未给出具体时间）'}`
+      : '官方今日没有预告重置时间';
+    const cards = v.resetCards ? '；有重置卡/额外额度' : '';
+    lines.push(`> **${quota.topic}**：${head}${cards}（置信度 ${v.confidence}${v.official ? '，官方来源' : '，非官方来源'}）`);
+    if (v.summary) lines.push('>', `> ${v.summary}`);
+    for (const entry of v.evidence.slice(0, 3)) lines.push(`> - ${entry.note || entry.url}：${entry.url}`);
+    lines.push('');
+  }
   const modeText = digest?.filterMode === 'no-candidates' ? '没有符合时效和去重条件的新条目'
     : digest?.filterMode === 'llm' ? '模型判断' : '兜底模式（未做模型筛选）';
   lines.push(`> 候选 ${totals.fetched} 条，保留 ${totals.kept} 条，滤掉 ${totals.dropped} 条。筛选方式：${modeText}。`);
@@ -2327,6 +2395,19 @@ export function defaultConfig() {
     // 每个阶段可以单独指定模型："provider/model"，留空 = 用上面的主模型。
     // 三个阶段各自独立调用、互不共享上下文，因此可以按阶段挑最合适的模型。
     stageModels: { filter: '', summary: '', explore: '' },
+    // 「额度重置」监控：独立于新闻聚合的一组检索，每天随简报一起跑
+    quotaWatch: {
+      enabled: true,
+      topic: 'OpenAI Codex 额度重置',
+      queries: [
+        'OpenAI Codex 重置额度 官方',
+        'OpenAI Codex 用量 重置卡',
+        'site:help.openai.com Codex usage limit reset',
+        'OpenAI Codex reset limit announcement',
+      ],
+      maxResults: 6,
+      maxAgeDays: 3,
+    },
     // 超过这个天数的一律不进候选（0 = 不限制）；防止 2025 年的老帖混进今天的简报
     maxAgeDays: 3,
     // 最近几天已经推过的条目不再重复推（0 = 不限制）
@@ -2385,6 +2466,21 @@ export function coerceConfig(raw) {
   if (Number.isFinite(raw.exploreRatio)) config.exploreRatio = clamp(Number(raw.exploreRatio), 0, 0.5);
   if (typeof raw.fastEffort === 'string' && /^(default|minimal|low|medium|high|xhigh|max)$/i.test(raw.fastEffort.trim())) {
     config.fastEffort = raw.fastEffort.trim().toLowerCase();
+  }
+  if (isPlainObject(raw.quotaWatch)) {
+    const qw = { ...config.quotaWatch };
+    if (typeof raw.quotaWatch.enabled === 'boolean') qw.enabled = raw.quotaWatch.enabled;
+    if (typeof raw.quotaWatch.topic === 'string' && raw.quotaWatch.topic.trim()) qw.topic = raw.quotaWatch.topic.trim().slice(0, 80);
+    if (Array.isArray(raw.quotaWatch.queries)) {
+      const queries = raw.quotaWatch.queries
+        .filter((q) => typeof q === 'string' && q.trim())
+        .map((q) => q.trim().slice(0, 200))
+        .slice(0, 8);
+      if (queries.length) qw.queries = queries;
+    }
+    if (Number.isInteger(raw.quotaWatch.maxResults)) qw.maxResults = clamp(raw.quotaWatch.maxResults, 1, 20);
+    if (Number.isInteger(raw.quotaWatch.maxAgeDays)) qw.maxAgeDays = clamp(raw.quotaWatch.maxAgeDays, 0, 30);
+    config.quotaWatch = qw;
   }
   if (isPlainObject(raw.stageModels)) {
     const stages = {};
@@ -2537,6 +2633,24 @@ export function applyConfigPatch(base, patch) {
       throw new ConfigError('fastEffort 只能是 default / minimal / low / medium / high / xhigh / max');
     }
     config.fastEffort = value;
+  }
+  if ('quotaWatch' in patch) {
+    const value = patch.quotaWatch;
+    if (!isPlainObject(value)) throw new ConfigError('quotaWatch 必须是对象');
+    const next = { ...config.quotaWatch };
+    if ('enabled' in value) next.enabled = requireBoolean(value.enabled, 'quotaWatch.enabled');
+    if ('topic' in value) next.topic = requireString(value.topic, 'quotaWatch.topic', 80).trim() || next.topic;
+    if ('queries' in value) {
+      if (!Array.isArray(value.queries)) throw new ConfigError('quotaWatch.queries 必须是数组');
+      const queries = value.queries
+        .filter((q) => typeof q === 'string' && q.trim())
+        .map((q) => q.trim().slice(0, 200));
+      if (queries.length === 0) throw new ConfigError('quotaWatch.queries 至少保留一条查询');
+      next.queries = queries.slice(0, 8);
+    }
+    if ('maxResults' in value) next.maxResults = requireInteger(value.maxResults, 'quotaWatch.maxResults', 1, 20);
+    if ('maxAgeDays' in value) next.maxAgeDays = requireInteger(value.maxAgeDays, 'quotaWatch.maxAgeDays', 0, 30);
+    config.quotaWatch = next;
   }
   if ('stageModels' in patch) {
     const value = patch.stageModels;
@@ -3591,6 +3705,73 @@ export function createRuntime(options = {}) {
    * 探索位：领域闸门（AI/科技/科学）先筛一遍，再让模型从里面挑主题分散的几条。
    * 模型不可用或输出不合法时，退回 pickExploration 的启发式排序。
    */
+  /**
+   * 「额度/重置」监控：独立于新闻聚合的一组检索 + 一次判读。
+   * 跟随主模型与主推理档（用户明确要求不单独配），失败不影响简报本身。
+   */
+  async function checkQuotaWatch(config, route, errors) {
+    const watch = isPlainObject(config?.quotaWatch) ? config.quotaWatch : {};
+    if (watch.enabled === false) return null;
+    const web = attempt(() => ctx.get?.('web'), undefined);
+    if (!web || typeof web.search !== 'function') {
+      errors.push('额度监控跳过：宿主没有可用的 web 搜索服务');
+      return null;
+    }
+    const queries = Array.isArray(watch.queries) && watch.queries.length ? watch.queries : [];
+    if (queries.length === 0) return null;
+
+    const maxResults = Number.isInteger(watch.maxResults) ? watch.maxResults : 6;
+    const seen = new Map();
+    for (const query of queries) {
+      try {
+        const result = await web.search({ query, maxResults, llmProvider: route?.provider });
+        for (const source of result?.sources || []) {
+          if (!source?.url || seen.has(source.url)) continue;
+          seen.set(source.url, {
+            url: source.url,
+            title: source.title || '',
+            snippet: source.snippet || source.summary || '',
+            publishedAt: source.publishedAt || '',
+          });
+        }
+      } catch (error) {
+        errors.push(`额度监控检索失败（${truncate(query, 24)}）：${messageOf(error)}`);
+      }
+    }
+
+    const sources = [...seen.values()].slice(0, Math.max(maxResults * 2, 8));
+    const base = {
+      checkedAt: clock().toISOString(),
+      topic: String(watch.topic ?? 'OpenAI Codex 额度重置'),
+      queries,
+      sources: sources.slice(0, 8),
+      verdict: null,
+    };
+    if (sources.length === 0) {
+      errors.push('额度监控：没有搜到任何结果');
+      return base;
+    }
+    if (!route) return base;
+
+    try {
+      const { system, prompt } = buildQuotaPrompt(base.topic, sources, today());
+      const { text } = await callModelEx({
+        route,
+        system,
+        prompt,
+        effort: batchEffort(config),
+        maxTokens: 1_200,
+        temperature: 0.2,
+        timeoutMs: 90_000,
+        label: '额度监控判读',
+      });
+      base.verdict = parseQuotaVerdict(text, sources);
+    } catch (error) {
+      errors.push(`额度监控判读失败：${messageOf(error)}`);
+    }
+    return base;
+  }
+
   async function pickExplorationItems(pool, count, kept, seed, route, errors) {
     if (!count || !pool.length) return [];
     const seen = kept.map(headlineSignature);
@@ -4041,8 +4222,21 @@ export function createRuntime(options = {}) {
     const selected = await selectReviewedItems(batch, config, judgement, route, {
       fallback: filterMode === 'fallback',
     });
-    await summarizeItems(selected.items, config, stageRoute(route, config, 'summary'), errors, deadline, batch.date);
-    return assembleDigest(batch, selected, filterMode);
+    // 额度监控与摘要并行：它有自己的检索与判读，失败只写进 errors，不影响简报
+    const [watch] = await Promise.all([
+      checkQuotaWatch(config, route, errors).catch((error) => {
+        errors.push(`额度监控失败：${messageOf(error)}`);
+        return null;
+      }),
+      summarizeItems(selected.items, config, stageRoute(route, config, 'summary'), errors, deadline, batch.date),
+    ]);
+    const digest = assembleDigest(batch, selected, filterMode);
+    if (watch) {
+      digest.quota = watch;
+      // markdown 是在 assembleDigest 里生成的，这里要带上门额监控那一节重算一次
+      digest.markdown = buildMarkdown(digest);
+    }
+    return digest;
   }
 
   function toDigestItem(item) {

@@ -287,6 +287,14 @@ window.__ModuleLoader__.load({
 .rssnews_tocItem:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
 .rssnews_tocCount{font-size:10.5px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;font-weight:500}
 
+.rssnews_quota{margin:16px 0 0;padding:10px 14px;border-radius:10px;border:.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);display:flex;flex-direction:column;gap:6px}
+.rssnews_quota.is-hot{border-color:var(--dsw-alias-state-business-primary)}
+.rssnews_quotaHead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rssnews_quotaTopic{font-size:12px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.rssnews_quotaBadge{font-size:11px;line-height:16px;padding:1px 7px;border-radius:999px;background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-secondary)}
+.rssnews_quotaBadge.is-hot{background:var(--dsw-alias-state-business-primary);color:var(--dsw-alias-bg-layer-1)}
+.rssnews_quotaBody{font-size:13px;line-height:21px;color:var(--dsw-alias-label-primary)}
+.rssnews_quotaMeta{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
 .rssnews_section{margin-top:40px;scroll-margin-top:58px}
 .rssnews_section.is-first{margin-top:28px}
 .rssnews_secHead{display:flex;align-items:center;gap:12px}
@@ -990,6 +998,26 @@ function isFallbackMode(mode) {
   return !!mode && /fallback|time|none|raw/i.test(String(mode))
 }
 
+function QuotaWatch(props) {
+  const quota = props.quota
+  if (!quota || !quota.verdict) return null
+  const v = quota.verdict
+  return h('div', { className: 'rssnews_quota' + (v.announced || v.resetCards ? ' is-hot' : '') },
+    h('div', { className: 'rssnews_quotaHead' },
+      h('span', { className: 'rssnews_quotaTopic' }, quota.topic || '额度监控'),
+      h('span', { className: 'rssnews_quotaBadge' + (v.announced ? ' is-hot' : '') },
+        v.announced ? (v.resetAt || '已预告重置') : '今日无官方公告'),
+      v.resetCards ? h('span', { className: 'rssnews_quotaBadge is-hot' }, '有重置卡') : null
+    ),
+    v.summary ? h('div', { className: 'rssnews_quotaBody' }, v.summary) : null,
+    h('div', { className: 'rssnews_quotaMeta' },
+      '置信度 ' + v.confidence + (v.official ? ' · 官方来源' : ' · 非官方来源')
+      + (Array.isArray(quota.evidence) && quota.evidence.length ? ' · 依据 ' + quota.evidence.length + ' 条' : '')
+      + (quota.checkedAt ? ' · 检查于 ' + fmtClock(quota.checkedAt) : '')
+    )
+  )
+}
+
 function NoticeList(props) {
   const d = props.digest
   const list = []
@@ -1549,6 +1577,7 @@ function DigestPanel() {
     h(Style),
     h('div', { className: 'rssnews_page' },
       header,
+      view && view.quota ? h(QuotaWatch, { quota: view.quota }) : null,
       h(NoticeList, {
         digest: view,
         running: running && !!view,
@@ -2051,6 +2080,33 @@ function SourceRow(props) {
                   patch({ budgetMinutes: raw === '' ? undefined : Number(raw) })
                 },
               }),
+            ),
+            h('div', { className: 'rssnews_set_span' },
+              h('div', { className: 'rssnews_set_label' }, '额度监控（每天随简报一起查）'),
+              h('label', { className: 'rssnews_set_check' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: !(draft.quotaWatch && draft.quotaWatch.enabled === false),
+                  onChange: (e) => patch({
+                    quotaWatch: Object.assign({}, draft.quotaWatch || {}, { enabled: e.target.checked }),
+                  }),
+                }),
+                '监控「' + ((draft.quotaWatch && draft.quotaWatch.topic) || 'OpenAI Codex 额度重置') + '」',
+              ),
+              h(Field, {
+                label: '检索词（每行一条，最多 8 条）',
+                hint: '用宿主自带的 web 搜索，跟随简报的模型与推理档；结果只进简报顶部，不影响新闻条目。',
+              },
+                h('textarea', {
+                  className: 'rssnews_set_textarea',
+                  value: (((draft.quotaWatch && draft.quotaWatch.queries) || []).join('\n')),
+                  onChange: (e) => patch({
+                    quotaWatch: Object.assign({}, draft.quotaWatch || {}, {
+                      queries: e.target.value.split('\n').map((line) => line.trim()).filter(Boolean),
+                    }),
+                  }),
+                }),
+              ),
             ),
             h('div', { className: 'rssnews_set_span' },
               h('div', { className: 'rssnews_set_label' }, T.stageTitle),
