@@ -2030,6 +2030,20 @@ function SourceRow(props) {
               onClick: onApplyUpdate,
               disabled: applying || !(updateInfo && updateInfo.behind),
             }, applying ? T.updateApplying : T.updateApply)),
+          state && state.autoUpdate
+            ? h('div', { className: 'rssnews_set_hint' },
+              state.autoUpdate.pendingRestart
+                ? '已自动更新到 ' + (state.autoUpdate.pendingRestart.to || '') + '，重启 Harness 后生效'
+                : (state.autoUpdate.lastResult
+                  ? (state.autoUpdate.lastResult.source === 'npm'
+                    ? 'npm 版本：当前 ' + (state.autoUpdate.lastResult.current || '?') + ' / 最新 ' + (state.autoUpdate.lastResult.latest || '?')
+                    : (state.autoUpdate.lastResult.behind === false
+                      ? '自动检查：已是最新'
+                      : (state.autoUpdate.lastResult.behind
+                        ? '自动检查：有新版本，' + (state.autoUpdate.lastResult.error ? '更新失败：' + state.autoUpdate.lastResult.error : '已处理')
+                        : (state.autoUpdate.lastResult.actionRequired || '自动检查：待下次检查'))))
+                  : '自动检查：尚未运行'))
+            : null,
           updateMsg ? h('div', { className: 'rssnews_set_hint' }, updateMsg) : null,
           updateInfo && updateInfo.remote && updateInfo.remote.message
             ? h('div', { className: 'rssnews_set_hint' }, updateInfo.remote.short + ' · ' + updateInfo.remote.message)
@@ -2084,6 +2098,27 @@ function SourceRow(props) {
                 ...((efforts.length ? efforts : ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
                   .map((id) => h('option', { key: id, value: id }, id === 'low' ? 'low（推荐）' : id))),
               ),
+            ),
+            h(Field, { label: '自动更新', hint: 'apply = 有新版本就自动拉取（拉完需重启）；check = 只提示；off = 不检查。' },
+              h('select', {
+                className: 'rssnews_set_input',
+                value: draft.autoUpdate || 'apply',
+                onChange: (e) => patch({ autoUpdate: e.target.value }),
+              },
+                h('option', { value: 'apply' }, 'apply（自动更新）'),
+                h('option', { value: 'check' }, 'check（只提示）'),
+                h('option', { value: 'off' }, 'off（关闭）'),
+              ),
+            ),
+            h(Field, { label: '更新检查间隔（小时）', hint: '1–72，默认 6。' },
+              h('input', {
+                className: 'rssnews_set_input',
+                type: 'number',
+                min: 1,
+                max: 72,
+                value: draft.updateCheckHours == null ? 6 : draft.updateCheckHours,
+                onChange: (e) => patch({ updateCheckHours: e.target.value === '' ? undefined : Number(e.target.value) }),
+              }),
             ),
             h(Field, { label: '生成总预算（分钟）', hint: '抓取 + 筛选 + 摘要合计允许多久，默认 20。到点还没写完的条目不生成摘要。' },
               h('input', {

@@ -692,6 +692,69 @@ test('npm 依赖中的更新命令不会操作外层项目的 Git 仓库', async
   assert.match(body.error, /不是 git 检出/);
 });
 
+test('compareVersions: 逐段比较版本号', () => {
+  assert.ok(news.compareVersions('0.18.2', '0.18.1') > 0);
+  assert.ok(news.compareVersions('0.19.0', '0.18.9') > 0);
+  assert.ok(news.compareVersions('1.0.0', '0.99.99') > 0);
+  assert.equal(news.compareVersions('0.18.1', '0.18.1'), 0);
+  assert.ok(news.compareVersions('0.18.0', '0.18.1') < 0);
+  assert.equal(news.compareVersions('v0.18.2', '0.18.2'), 0);
+});
+
+test('配置：autoUpdate 与 updateCheckHours 的校验', () => {
+  const base = news.defaultConfig();
+  assert.equal(base.autoUpdate, 'apply');
+  assert.equal(base.updateCheckHours, 6);
+  assert.equal(news.applyConfigPatch(base, { autoUpdate: 'check' }).autoUpdate, 'check');
+  assert.throws(() => news.applyConfigPatch(base, { autoUpdate: 'always' }), /autoUpdate/);
+  assert.throws(() => news.applyConfigPatch(base, { updateCheckHours: 0 }), /updateCheckHours/);
+  const coerced = news.coerceConfig({ updateCheckHours: 999 });
+  assert.equal(coerced.updateCheckHours, 72, '超上限被夹到 72');
+});
+
+test('autoUpdate: 落后且干净时自动拉取并标记待重启；脏工作区不拉', async (t) => {
+  const { runtime } = await makeRuntime(t, { config: smallConfig({ autoUpdate: 'apply' }) });
+  let pulls = 0;
+  const local = { ok: true, sha: 'aaaaaaa1111', short: 'aaaaaaa', dirty: false };
+  const remote = { ok: true, sha: 'bbbbbbb2222', short: 'bbbbbbb' };
+  runtime.__setUpdateProbeForTest({
+    localRevision: async () => local,
+    remoteRevision: async () => remote,
+    applyUpdate: async () => {
+      pulls += 1;
+      return { ok: true, changed: true, from: 'aaaaaaa', to: 'bbbbbbb', needsRestart: true };
+    },
+  });
+  const first = await runtime.autoUpdateTick();
+  assert.equal(pulls, 1, '落后时应自动 fast-forward');
+  assert.equal(first.ok, true);
+  assert.ok(runtime.__autoUpdateState().pendingRestart, '拉完应标记需要重启');
+
+  runtime.__setUpdateProbeForTest({
+    localRevision: async () => ({ ...local, dirty: true }),
+    remoteRevision: async () => remote,
+    applyUpdate: async () => { pulls += 1; return { ok: false, error: '脏' }; },
+  });
+  runtime.__resetAutoUpdateThrottleForTest();
+  await runtime.autoUpdateTick();
+  assert.equal(pulls, 1, '脏工作区不应触发 pull');
+});
+
+test('autoUpdate: off 时既不检查也不拉取；check 时只报告', async (t) => {
+  const { runtime } = await makeRuntime(t, { config: smallConfig({ autoUpdate: 'off' }) });
+  let pulls = 0;
+  let checks = 0;
+  runtime.__setUpdateProbeForTest({
+    localRevision: async () => { checks += 1; return { ok: true, sha: 'a1', short: 'a1', dirty: false }; },
+    remoteRevision: async () => ({ ok: true, sha: 'b2', short: 'b2' }),
+    applyUpdate: async () => { pulls += 1; return { ok: true, changed: true }; },
+  });
+  const off = await runtime.autoUpdateTick();
+  assert.equal(off, null);
+  assert.equal(checks, 0, 'off 时不应该探测');
+  assert.equal(pulls, 0);
+});
+
 test('parseRemoteCommit + hasUpdate: 判断远端是否更新', () => {
   const remote = news.parseRemoteCommit(JSON.stringify({
     sha: 'abcdef1234567890',

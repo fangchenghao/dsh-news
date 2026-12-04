@@ -821,3 +821,27 @@ Tibo Codex 重置 / Tibo Codex reset limit / Tibo Sottiaux Codex 额度 / "Tibo"
 - 调查优先查看官方更新、OpenAI 和 Tibo 的原帖，并在配置启用了相应人物查询时检索 CocoLoop 的公开首帖。重置预告与重置卡分别需要有日期、可追溯并支持该事实的引用。讨论帖、常规用量窗口和旧预告不会单独触发提醒。
 - `digest.quota` 保存运行方式、取得的来源、查询和判读。有原生会话编号时一并记录。Markdown 与阅读卡片展示证据链接。缺少有效判读时保留已读到的线索和摘录。过去七天以相同时间和证据报道过的预告会标出之前的收录日期。
 - 核查有独立时限，且受日报总预算约束。Harness 缺少 Agent 服务时使用兼容检索与判读。网络、模型或桌面 CLI 故障会记录在本次日报。两个入口仍可完成新闻归档。
+
+## 37. 自动更新（0.19.0）
+
+用户问：GitHub 已到 0.18.2，为什么插件没自动更新。
+
+事实核查：本地确实落后 1 个提交（`c1c3714`）。**原因是根本没有任何后台检查**——之前只有设置页的
+「检查更新」按钮，`state.update` 只是把上次结果回显。定时器里只有生成任务，没有更新巡检。
+
+现在：
+
+| 项 | 行为 |
+|---|---|
+| `autoUpdate` | `apply`（默认，有新版就 fast-forward）/ `check`（只提示）/ `off` |
+| `updateCheckHours` | 1–72，默认 6；实际巡检每小时醒来一次，按这个间隔节流 |
+| 触发时机 | 挂载 30 秒后第一次，之后每小时一次 |
+| 脏工作区 | **在自动更新层就短路**，连 pull 都不调用，只记 `actionRequired` |
+| git 安装 | 比对远端 `main` 的 HEAD，落后就 `git pull --ff-only` |
+| npm 安装 | 非 git 检出时查 `registry.npmjs.org/<pkg>/latest`，只报告版本差（自动重装不能静默做） |
+| 拉完 | `autoUpdateState.pendingRestart = { from, to }`，`/state` 暴露，设置页显示「已自动更新到 X，重启后生效」 |
+
+`/state.autoUpdate` 结构：`{ lastAttemptAt, lastResult, pendingRestart }`。
+
+测试：三个新用例覆盖「落后且干净 → 自动拉 + 标记待重启」「脏工作区 → 不拉」「off → 完全不探测」，
+另有 `compareVersions()` 的边界（`0.19.0 > 0.18.9`、`v` 前缀、非数字段兜底）。

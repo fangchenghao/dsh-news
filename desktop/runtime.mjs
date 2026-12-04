@@ -34,6 +34,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -46,7 +47,7 @@ import { runHarnessQuotaAgent, waitWithSignal } from './quota-agent.mjs';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.18.2';
+export const CODE_VERSION = '0.19.0';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 const QUOTA_TIMEOUT_MS = 90_000;
@@ -1901,6 +1902,19 @@ export function buildQuotaPrompt(topic, sources, today) {
   return { system, prompt: '本期日期 ' + today + '。请核查 Codex 额度重置与重置卡。\n【检索结果】\n' + JSON.stringify(material) };
 }
 
+/** 语义化版本比较：a>b 返回正数。非数字段按字符串比。 */
+export function compareVersions(a, b) {
+  const parse = (v) => String(v ?? '').replace(/^v/i, '').split(/[.+-]/).slice(0, 3).map((n) => Number.parseInt(n, 10));
+  const left = parse(a);
+  const right = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    const x = Number.isFinite(left[i]) ? left[i] : 0;
+    const y = Number.isFinite(right[i]) ? right[i] : 0;
+    if (x !== y) return x - y;
+  }
+  return 0;
+}
+
 /** 结果是否落在白名单域名内（子域自动匹配）。白名单为空表示不过滤。 */
 export function isAllowedDomain(url, domains) {
   const list = Array.isArray(domains) ? domains.filter(Boolean) : [];
@@ -2709,6 +2723,10 @@ export function defaultConfig() {
     fastEffort: 'low',
     // 一次生成总共允许多少分钟（抓取 + 筛选 + 摘要），默认 20
     budgetMinutes: 20,
+    // 自动更新：off=不查；check=只提示；apply=有新版就 git fast-forward（默认）
+    autoUpdate: 'apply',
+    // 多久检查一次（小时）
+    updateCheckHours: 6,
     // 每个阶段可以单独指定模型："provider/model"，留空 = 用上面的主模型。
     // 三个阶段各自独立调用、互不共享上下文，因此可以按阶段挑最合适的模型。
     stageModels: { filter: '', summary: '', explore: '' },
@@ -2852,6 +2870,11 @@ export function coerceConfig(raw) {
     }
     config.stageModels = { ...config.stageModels, ...stages };
   }
+  if (Number.isFinite(raw.budgetMinutes)) config.budgetMinutes = clamp(Number(raw.budgetMinutes), 1, 120);
+  if (typeof raw.autoUpdate === 'string' && /^(off|check|apply)$/i.test(raw.autoUpdate.trim())) {
+    config.autoUpdate = raw.autoUpdate.trim().toLowerCase();
+  }
+  if (Number.isFinite(raw.updateCheckHours)) config.updateCheckHours = clamp(Number(raw.updateCheckHours), 1, 72);
   if (Number.isFinite(raw.budgetMinutes)) config.budgetMinutes = clamp(Number(raw.budgetMinutes), 1, 120);
   if (Number.isInteger(raw.maxAgeDays)) config.maxAgeDays = clamp(raw.maxAgeDays, 0, 30);
   if (Number.isInteger(raw.repeatWindowDays)) config.repeatWindowDays = clamp(raw.repeatWindowDays, 0, 60);
@@ -3035,6 +3058,16 @@ export function applyConfigPatch(base, patch) {
       next[key] = raw.trim().slice(0, 200);
     }
     config.stageModels = next;
+  }
+  if ('autoUpdate' in patch) {
+    const value = String(patch.autoUpdate ?? '').trim().toLowerCase();
+    if (!['off', 'check', 'apply'].includes(value)) {
+      throw new ConfigError('autoUpdate 只能是 off / check / apply');
+    }
+    config.autoUpdate = value;
+  }
+  if ('updateCheckHours' in patch) {
+    config.updateCheckHours = requireInteger(patch.updateCheckHours, 'updateCheckHours', 1, 72);
   }
   if ('budgetMinutes' in patch) {
     const value = Number(patch.budgetMinutes);
@@ -3783,6 +3816,8 @@ export function createRuntime(options = {}) {
   // -------------------------------------------------------------------------
   const packageDir = fileURLToPath(new URL('../', import.meta.url));
   let updateCache = { at: 0, value: null };
+  // 自动更新状态：pendingRestart 表示文件已换但宿主还跑着旧代码
+  const autoUpdateState = { lastAttemptAt: 0, lastResult: null, pendingRestart: null };
 
   function git(args, cwd = packageDir) {
     return new Promise((resolve) => {
@@ -3868,6 +3903,38 @@ export function createRuntime(options = {}) {
     }
   }
 
+  /** 读本地 package.json 的版本号。 */
+  async function localPackageVersion() {
+    try {
+      const text = await readFile(new URL('../package.json', import.meta.url), 'utf8');
+      return String(JSON.parse(text)?.version ?? '');
+    } catch {
+      return '';
+    }
+  }
+
+  /** 从 npm registry 查最新版本（非 git 安装时的更新来源）。 */
+  async function remoteNpmVersion(config) {
+    const pkg = PACKAGE_ID;
+    if (!pkg || pkg.startsWith('@local/')) return { ok: false, error: '本地包没有发布到 npm' };
+    const proxyMode = parseProxyMode(config?.proxy);
+    let proxy = '';
+    if (proxyMode.mode === 'proxy') proxy = proxyMode.url;
+    else if (proxyMode.mode !== 'direct') proxy = await detectProxy().catch(() => '');
+    try {
+      const res = await execCurl(`https://registry.npmjs.org/${encodeURIComponent(pkg).replace('%40', '@')}/latest`, {
+        proxy,
+        timeoutMs: 20_000,
+        headers: ['Accept: application/json', 'User-Agent: dsh-news-updater'],
+      });
+      if (!res || res.ok !== true) return { ok: false, error: res?.error || 'registry 不可达' };
+      const parsed = JSON.parse(String(res.body ?? ''));
+      return { ok: true, version: String(parsed?.version ?? ''), url: `https://www.npmjs.com/package/${pkg}` };
+    } catch (error) {
+      return { ok: false, error: messageOf(error) };
+    }
+  }
+
   async function checkUpdate(force) {
     const now = clock().getTime();
     if (!force && updateCache.value && now - updateCache.at < UPDATE_CHECK_TTL_MS) return updateCache.value;
@@ -3885,6 +3952,79 @@ export function createRuntime(options = {}) {
     };
     updateCache = { at: now, value };
     return value;
+  }
+
+  /**
+   * 自动更新：按 updateCheckHours 的节奏检查一次；autoUpdate 为 'apply' 时自动 fast-forward。
+   * 两类安装都支持：git 检出比对远端 HEAD；npm 安装比对 registry 的 latest。
+   */
+  // 测试钩子：只替换「怎么探测上游」，生产路径不变
+  let updateProbe = null;
+  function __setUpdateProbeForTest(probe) {
+    updateProbe = probe || null;
+  }
+  function __resetAutoUpdateThrottleForTest() {
+    autoUpdateState.lastAttemptAt = 0;
+    autoUpdateState.lastResult = null;
+  }
+
+  async function autoUpdateTick() {
+    const config = await loadConfig();
+    const hours = Number.isFinite(config.updateCheckHours) ? Math.min(72, Math.max(1, config.updateCheckHours)) : 6;
+    const now = clock().getTime();
+    if (now - autoUpdateState.lastAttemptAt < hours * 60 * 60 * 1000) return autoUpdateState.lastResult;
+    autoUpdateState.lastAttemptAt = now;
+
+    const mode = String(config.autoUpdate ?? 'apply');
+    if (mode === 'off') return null;
+
+    const probe = updateProbe;
+    const local = probe ? await probe.localRevision() : await localRevision();
+    if (!local.ok) {
+      // 不是 git 检出：走 npm registry
+      const remote = await remoteNpmVersion(config);
+      const current = await localPackageVersion();
+      if (!remote.ok || !remote.version) {
+        autoUpdateState.lastResult = { ok: false, at: now, error: remote.error || '无法查询 npm' };
+        return autoUpdateState.lastResult;
+      }
+      const behind = compareVersions(remote.version, current) > 0;
+      autoUpdateState.lastResult = {
+        ok: true, at: now, source: 'npm', current, latest: remote.version, behind,
+        actionRequired: behind ? `npm 安装需要手动升级：npm i -g ${PACKAGE_ID}@${remote.version}` : '',
+      };
+      return autoUpdateState.lastResult;
+    }
+
+    // 工作区有未提交改动时不自动拉：宁可停在旧版本，也不覆盖用户/开发中的改动
+    if (local.dirty) {
+      autoUpdateState.lastResult = {
+        ok: true, at: now, source: 'git', behind: null, current: local.short,
+        actionRequired: '插件目录有未提交的改动，已跳过自动更新',
+      };
+      return autoUpdateState.lastResult;
+    }
+    const info = probe
+      ? {
+        behind: hasUpdate(local.sha, (await probe.remoteRevision()).sha),
+        local: { sha: local.sha, short: local.short },
+        remote: await probe.remoteRevision(),
+      }
+      : await checkUpdate(true);
+    if (!info.behind) {
+      autoUpdateState.lastResult = { ok: true, at: now, source: 'git', behind: false, current: info.local?.short, latest: info.remote?.short };
+      return autoUpdateState.lastResult;
+    }
+    if (mode === 'check') {
+      autoUpdateState.lastResult = { ok: true, at: now, source: 'git', behind: true, current: info.local?.short, latest: info.remote?.short, actionRequired: '有新版本，可在设置页点「立即更新」' };
+      return autoUpdateState.lastResult;
+    }
+    const applied = probe ? await probe.applyUpdate() : await applyUpdate();
+    if (applied.ok && applied.changed) {
+      autoUpdateState.pendingRestart = { from: applied.from, to: applied.to, at: now };
+    }
+    autoUpdateState.lastResult = { ok: applied.ok, at: now, source: 'git', ...applied };
+    return autoUpdateState.lastResult;
   }
 
   /** 拉取更新：只做 fast-forward，脏工作区直接拒绝。装的是本地链接包，拉完需要重启宿主生效。 */
@@ -5112,6 +5252,7 @@ export function createRuntime(options = {}) {
         version: CODE_VERSION,
         // 只回缓存，state 不应该因为检查更新而变慢
         update: updateCache.value,
+        autoUpdate: { ...autoUpdateState, pendingRestart: autoUpdateState.pendingRestart },
         taste: { ...taste, votes: Object.fromEntries(Object.entries(fb.votes).map(([id, v]) => [id, v.vote])) },
         candidateSelection: {
           mode: 'reserve-then-fill',
@@ -5314,6 +5455,10 @@ export function createRuntime(options = {}) {
     handleUpdateApply,
     handleModels,
     checkUpdate,
+    autoUpdateTick,
+    __setUpdateProbeForTest,
+    __resetAutoUpdateThrottleForTest,
+    __autoUpdateState: () => ({ ...autoUpdateState }),
     isRunning: () => running,
     lastError: () => lastError,
     promptText: () => promptCache.date === today() ? promptCache.text : '',
@@ -5486,9 +5631,21 @@ export function registerScheduler(ctx, runtime) {
     }, MOUNT_CATCH_UP_MS);
     if (typeof catchUp.unref === 'function') catchUp.unref();
 
+    // 自动更新：每小时探一次，是否真的查/拉由 config.updateCheckHours 与 autoUpdate 决定
+    const updateSweep = setInterval(() => {
+      void runtime.autoUpdateTick().catch((error) => log.warn(`自动更新检查失败：${messageOf(error)}`));
+    }, 60 * 60 * 1000);
+    if (typeof updateSweep.unref === 'function') updateSweep.unref();
+    const firstUpdate = setTimeout(() => {
+      void runtime.autoUpdateTick().catch((error) => log.warn(`自动更新检查失败：${messageOf(error)}`));
+    }, 30_000);
+    if (typeof firstUpdate.unref === 'function') firstUpdate.unref();
+
     return () => {
       clearInterval(interval);
       clearTimeout(catchUp);
+      clearInterval(updateSweep);
+      clearTimeout(firstUpdate);
     };
   };
 
