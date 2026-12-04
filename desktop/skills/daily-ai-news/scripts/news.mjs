@@ -7,6 +7,7 @@ import {
   buildFilterPrompt, buildMarkdown, createRuntime, digestRevision, isDateString, localDateString,
   parseFilterResponse, redactSecrets, sanitizeSummary,
 } from '../../../runtime.mjs';
+import { investigateDesktopQuota } from './quota-agent.mjs';
 
 const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const WEEK = 7 * 24 * 60 * 60 * 1000;
@@ -48,16 +49,33 @@ async function publish(runtime, state, selected) {
   return ready(batch.date, saved.digest, saved.superseded);
 }
 
-async function prepare(runtime, refresh) {
+async function prepare(runtime, refresh, runQuotaAgent) {
   const start = runtime.desktop.now();
   const date = localDateString(start);
   const previous = await runtime.readDigest(date);
   if (previous && !refresh) return ready(date, previous);
   const config = await runtime.loadConfig();
-  const batch = await runtime.desktop.collectCandidates(config, start);
   const baseline = digestRevision(previous);
-  const duringFetch = await runtime.desktop.supersedingEdition(date, baseline);
-  if (duringFetch) return ready(date, duringFetch, true);
+  const controller = new AbortController();
+  const quotaErrors = [];
+  const quota = config.enabled && config.quotaWatch.enabled && config.sources.some((source) => source.enabled)
+    ? investigateDesktopQuota(runtime, config, { date, at: start }, controller.signal, quotaErrors, runQuotaAgent)
+    : null;
+  let batch;
+  try {
+    batch = await runtime.desktop.collectCandidates(config, start);
+    const duringFetch = await runtime.desktop.supersedingEdition(date, baseline);
+    if (duringFetch) return ready(date, duringFetch, true);
+    if (quota) {
+      batch.quota = await quota;
+      batch.errors.push(...quotaErrors);
+      const duringCheck = await runtime.desktop.supersedingEdition(date, baseline);
+      if (duringCheck) return ready(date, duringCheck, true);
+    }
+  } finally {
+    controller.abort();
+    await quota;
+  }
   // 源地址可能带有私有订阅参数，阅读与模型判断只需要源的名称和抓取状态。
   batch.sourceReports = batch.sourceReports.map((report) => ({
     ...report, url: '', error: redactSecrets(report.error),
@@ -127,10 +145,10 @@ async function finish(runtime, selection) {
   return publish(runtime, state, state.selected);
 }
 
-export async function runCommand(args, runtime = createRuntime(), input = process.stdin) {
+export async function runCommand(args, runtime = createRuntime(), input = process.stdin, { runQuotaAgent } = {}) {
   const [command, arg] = args;
   if (args.length <= 2) {
-    if (command === 'prepare' && (!arg || arg === '--refresh')) return prepare(runtime, Boolean(arg));
+    if (command === 'prepare' && (!arg || arg === '--refresh')) return prepare(runtime, Boolean(arg), runQuotaAgent);
     if (command === 'review' && arg) return review(runtime, arg);
     if (command === 'finish' && arg) return finish(runtime, arg);
     if (command === 'interests' && (!arg || arg === '--stdin')) {

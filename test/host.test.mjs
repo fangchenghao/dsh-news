@@ -253,6 +253,7 @@ function smallConfig(patch = {}) {
     exploreRatio: 0,
     maxAgeDays: 0,
     repeatWindowDays: 0,
+    quotaWatch: { enabled: false },
     model: { provider: 'test-provider', model: 'test-model' },
     sources: [
       { id: 'feed-a', name: 'Feed A', type: 'rss', url: 'https://a.example/rss', category: '媒体', enabled: true },
@@ -683,10 +684,8 @@ test('npm 依赖中的更新命令不会操作外层项目的 Git 仓库', async
     'commit', '--quiet', '--allow-empty', '-m', 'fixture',
   ], { cwd: project });
   const dir = path.join(project, 'node_modules', '@fffangchenghao', 'dsh-news', 'desktop');
-  await fsp.mkdir(dir, { recursive: true });
-  const file = path.join(dir, 'runtime.mjs');
-  await fsp.copyFile(new URL('../desktop/runtime.mjs', import.meta.url), file);
-  const installed = await import(pathToFileURL(file).href);
+  await fsp.cp(new URL('../desktop/', import.meta.url), dir, { recursive: true });
+  const installed = await import(pathToFileURL(path.join(dir, 'runtime.mjs')).href);
   const runtime = installed.createRuntime({ root: path.join(project, 'data') });
   const { body } = await runtime.handleUpdateApply();
   assert.equal(body.ok, false);
@@ -1147,202 +1146,522 @@ test('generate: 某阶段单独配模型时，该阶段调用使用该模型', a
   assert.ok(seen.some((call) => call.model === 'test-model'), '其余阶段仍用主模型');
 });
 
+function quotaConfig(source, quota = {}) {
+  return smallConfig({ sources: [source], maxItems: 2, quotaWatch: { enabled: true, ...quota } });
+}
+
 test('额度监控：检索 + 判读，结果写进 digest.quota', async (t) => {
-  const llm = makeLlm({
-    filter: (prompt) => (prompt.includes('额度')
-      ? JSON.stringify({
-        announced: true, resetAt: '12-05 08:00', resetCards: true, official: true,
-        confidence: 'high', summary: '官方公告说明天早上重置，并给了一张重置卡。',
-        evidence: [{ url: 'https://help.openai.com/a', note: '官方公告' }],
-      })
-      : filterJson(prompt, () => true)),
-  });
-  const web = {
-    search: async ({ query }) => ({
-      sources: [{ url: 'https://help.openai.com/a', title: 'Codex 额度重置公告', snippet: '明天 08:00 重置', publishedAt: '2026-12-04' }],
-      truncated: false,
-    }),
-  };
+  const url = 'https://help.openai.com/a';
+  const llm = makeLlm({ filter: (prompt) => (prompt.includes('【检索结果】')
+    ? JSON.stringify({ announced: true, resetAt: '11-04 08:00', resetCards: true, official: true,
+      confidence: 'high', summary: '官方预告明早重置，并发放一张重置卡。', evidence: [{ url, note: '公告原文' }] })
+    : filterJson(prompt, () => true)) });
+  const web = { search: async ({ query, maxResults, llmProvider }, signal) => {
+    assert.match(query, /after:2026-10-31/);
+    assert.equal(maxResults, 6);
+    assert.equal(llmProvider, 'test-provider');
+    assert.ok(signal instanceof AbortSignal);
+    return { sources: [{ url, title: 'Codex 额度重置公告', snippet: '明天 08:00 再次重置，并发放一张重置卡。', publishedAt: TODAY }] };
+  } };
   const source = smallConfig().sources[0];
-  const { runtime } = await makeRuntime(t, {
-    services: { llm, web },
-    execCurl: makeCurl({ [source.url]: makeFeed(2) }),
-    config: smallConfig({ sources: [source], maxItems: 2 }),
-  });
-  const result = await runtime.generate();
-  assert.equal(result.ok, true, result.error);
-  assert.ok(result.digest.quota, '应该有额度监控结果');
-  assert.equal(result.digest.quota.verdict.announced, true);
-  assert.equal(result.digest.quota.verdict.resetAt, '12-05 08:00');
-  assert.equal(result.digest.quota.verdict.resetCards, true);
-  assert.match(result.digest.markdown, /额度重置/);
+  const { runtime } = await makeRuntime(t, { services: { llm, web }, execCurl: makeCurl({ [source.url]: makeFeed(2) }), config: quotaConfig(source) });
+  const { digest } = await runtime.generate();
+  assert.equal(digest.quota.verdict.announced, true);
+  assert.equal(digest.quota.verdict.resetAt, '11-04 08:00');
+  assert.equal(digest.quota.verdict.resetCards, true);
+  assert.equal(digest.quota.verdict.official, true);
+  assert.match(digest.markdown, /额度重置/);
 });
 
-test('额度监控：宿主搜索失败时走 Google News 兜底，且错误只记一次', async (t) => {
-  const llm = makeLlm({
-    filter: (prompt) => (prompt.includes('额度')
-      ? JSON.stringify({ announced: false, resetAt: '', resetCards: false, official: false, confidence: 'low', summary: '没有官方公告', evidence: [] })
-      : filterJson(prompt, () => true)),
-  });
-  const web = { search: async () => { throw new Error('DeepSeek API error (HTTP 402): Insufficient Balance'); } };
-  const googleNews = `<?xml version="1.0"?><rss version="2.0"><channel><title>g</title>
-    <item><title>Codex 额度重置公告</title><link>https://example.com/a</link><description>明天重置</description></item>
-  </channel></rss>`;
-  const source = smallConfig().sources[0];
-  const { runtime } = await makeRuntime(t, {
-    services: { llm, web },
-    execCurl: (() => {
-      const stub = async (url) => {
-        if (url === source.url) return { ok: true, status: 200, body: makeFeed(2), error: '' };
-        if (url.startsWith('https://news.google.com/rss/search')) {
-          return { ok: true, status: 200, body: googleNews, error: '' };
-        }
-        return { ok: false, status: 404, body: '', error: 'HTTP 404' };
-      };
-      return stub;
-    })(),
-    config: smallConfig({ sources: [source], maxItems: 2 }),
-  });
-  const result = await runtime.generate();
-  assert.equal(result.ok, true, result.error);
-  const lines = result.digest.errors.filter((line) => /额度监控/.test(line));
-  assert.equal(lines.filter((line) => /搜索失败/.test(line)).length, 1, '同一类错误只记一次');
-  assert.ok(lines.some((line) => /兜底/.test(line)));
-  assert.ok(result.digest.quota, '兜底成功后仍应产出监控结果');
-  assert.ok(result.digest.quota.sources.length >= 1);
+test('额度监控：宿主搜索报错或缺失时核对 Google News 的聚合链接与转述出处', async (t) => {
+  const relay = 'https://news.google.com/rss/articles/CBMiExampleReport';
+  const noise = 'https://news.google.com/rss/articles/CBMiUnrelated';
+  const googleNews = '<rss><channel><title>Google News</title><item><title>Tibo 预告明天再次重置 Codex 额度 - 科技媒体</title>'
+    + '<link>' + relay + '</link><pubDate>Tue, 03 Nov 2026 00:00:00 GMT</pubDate>'
+    + '<description>&lt;a href="' + relay + '"&gt;Tibo：Codex 明天再次重置&lt;/a&gt;</description>'
+    + '<source url="https://press.example">科技媒体</source></item>'
+    + '<item><title>Codex 介绍</title><link>' + noise + '</link><description>产品百科</description>'
+    + '<source url="https://press.example">科技媒体</source></item></channel></rss>';
+  for (const web of [undefined, { search: async () => { throw new Error('HTTP 402 Insufficient Balance'); } }]) {
+    const llm = makeLlm({ filter: (prompt) => prompt.includes('【检索结果】')
+      ? JSON.stringify({ announced: true, resetAt: '明天', resetCards: false, official: true, confidence: 'high',
+        summary: '明天再次重置。', evidence: [{ url: relay }] })
+      : filterJson(prompt) });
+    const source = smallConfig().sources[0];
+    const execCurl = async (url) => {
+      if (url === source.url) return { ok: true, status: 200, body: makeFeed(1) };
+      if (url.startsWith('https://news.google.com/rss/search')) return { ok: true, status: 200, body: googleNews };
+      return { ok: false, status: 404, body: '' };
+    };
+    const { runtime } = await makeRuntime(t, { services: { llm, web }, execCurl, config: quotaConfig(source) });
+    const { digest } = await runtime.generate();
+    assert.ok(digest.errors.some((msg) => /Google News 兜底/.test(msg)));
+    if (web) assert.equal(digest.errors.filter((msg) => /宿主搜索失败/.test(msg)).length, 1);
+    assert.deepEqual(digest.quota.sources.map((item) => item.url), [relay]);
+    assert.equal(digest.quota.verdict.announced, true);
+    assert.equal(digest.quota.verdict.official, false);
+    assert.match(digest.quota.verdict.summary, /转述自 Tibo/);
+  }
 });
 
 test('额度监控：判读被截断时减少来源重试，重试预算仍是 2400', async (t) => {
-  let quotaCalls = 0;
-  const tokens = [];
+  const calls = [];
+  const url = 'https://help.openai.com/0';
   const llm = makeLlm();
   const baseStream = llm.stream.bind(llm);
   llm.stream = (request) => {
-    if (String(request.system || '').includes('重置')) {
-      quotaCalls += 1;
-      tokens.push(request.maxTokens);
-      if (quotaCalls === 1) {
-        return (async function* truncated() {
-          yield { type: 'text-delta', text: '{"announced": true, "resetAt"' };
-          yield { type: 'finish', reason: { kind: 'max-tokens' } };
-        })();
-      }
-      return (async function* ok() {
-        yield { type: 'text-delta', text: '{"announced":true,"resetAt":"12-05","resetCards":false,"official":true,"confidence":"high","summary":"已预告","evidence":[]}' };
+    if (!String(request.system || '').includes('重置卡')) return baseStream(request);
+    calls.push(request);
+    return (async function* () {
+      if (calls.length === 1) {
+        yield { type: 'text-delta', text: '{"announced":true,"resetAt"' };
+        yield { type: 'finish', reason: { kind: 'max-tokens' } };
+      } else {
+        yield { type: 'text-delta', text: JSON.stringify({ announced: true, resetAt: '明天', resetCards: false,
+          official: true, confidence: 'high', summary: '已预告重置。', evidence: [{ url }] }) };
         yield { type: 'finish', reason: { kind: 'stop' } };
-      })();
+      }
+    })();
+  };
+  const web = { search: async () => ({ sources: Array.from({ length: 6 }, (_, i) => ({
+    url: 'https://help.openai.com/' + i, title: 'Codex 额度重置公告 ' + i, snippet: '我们明天将为所有用户重置 Codex 额度。', publishedAt: TODAY,
+  })) }) };
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, { services: { llm, web }, execCurl: makeCurl({ [source.url]: makeFeed(2) }), config: quotaConfig(source) });
+  const { digest } = await runtime.generate();
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every((request) => request.maxTokens === 2_400));
+  assert.equal(JSON.parse(calls[1].messages[0].content[0].text.split('【检索结果】\n')[1]).length, 3);
+  assert.equal(digest.quota.verdict.announced, true);
+});
+
+test('额度监控：正文里的短引文、发帖时间和转述标签一起进入模型，多次命中只抓一次', async (t) => {
+  const url = 'https://bbs.example/t/27308';
+  const web = { search: async ({ query }) => ({ sources: query.includes('Tibo')
+    ? [{ url, title: 'Codex 额度今天重置，你用完了吗？' }] : [] }) };
+  const article = '<html><head><meta property="article:published_time" content="2026-11-03T01:00:00Z"></head>'
+    + '<article><p>Tibo 原话：我们明天会再次重置，最迟 EOD。</p></article></html>';
+  const llm = makeLlm({ filter: (prompt) => {
+    if (!prompt.includes('【检索结果】')) return filterJson(prompt, () => true);
+    assert.match(prompt, /最迟 EOD/);
+    assert.match(prompt, /2026-11-03/);
+    assert.match(prompt, /转述/);
+    return JSON.stringify({ announced: true, resetAt: '明天 EOD 前', resetCards: false, official: false,
+      confidence: 'medium', summary: '转述自 Tibo：明天 EOD 前会再次重置。', evidence: [{ url }] });
+  } });
+  const source = smallConfig().sources[0];
+  const execCurl = makeCurl({ [source.url]: makeFeed(2), [url]: article });
+  const { runtime } = await makeRuntime(t, { services: { llm, web }, execCurl, config: quotaConfig(source) });
+  const { digest } = await runtime.generate();
+  assert.equal(digest.quota.sources.find((s) => s.url === url)?.repost, true);
+  assert.equal(digest.quota.verdict.announced, true);
+  assert.equal(digest.quota.verdict.official, false);
+  const reads = execCurl.calls.filter((call) => call.url === url);
+  assert.equal(reads.length, 1);
+  assert.ok(reads[0].timeoutMs > 0 && Number.isFinite(reads[0].timeoutMs));
+});
+
+test('额度监控：没有可信来源时明确标 noSources', async (t) => {
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, { services: { llm: makeLlm(), web: { search: async () => ({ sources: [] }) } },
+    execCurl: makeCurl({ [source.url]: makeFeed(2) }), config: quotaConfig(source) });
+  const { digest } = await runtime.generate();
+  assert.equal(digest.quota.verdict.noSources, true);
+  assert.equal(digest.quota.verdict.confidence, 'none');
+  assert.ok(digest.errors.some((line) => /没有可信来源/.test(line)));
+});
+
+test('额度监控：核实官方原帖、保留转述席位，排除过期、未来、常规说明和离题的帖子', async (t) => {
+  const source = smallConfig().sources[0];
+  const repost = { url: 'https://someblog.example/post', title: 'Tibo just announced a Codex reset card',
+    snippet: 'Tibo Sottiaux says Codex users get an extra reset card.', publishedAt: TODAY };
+  const official = Array.from({ length: 8 }, (_, i) => ({ url: 'https://openai.com/post/' + i,
+    title: 'Codex reset announcement', snippet: 'We will reset Codex usage limits for everyone tomorrow.', publishedAt: TODAY }));
+  const unwanted = [
+    { url: 'https://help.openai.com/reset', title: 'Codex reset policy', snippet: 'Your quota resets every five hours.', publishedAt: TODAY },
+    { ...official[0], url: 'https://openai.com/old', publishedAt: '2026-08-12' },
+    { ...official[0], url: 'https://openai.com/future', publishedAt: '2027-01-01' },
+    { url: 'https://baike.example/openai', title: 'OpenAI 百科' },
+  ];
+  const web = { search: async ({ query }) => {
+    if (query.includes('Tibo')) return { sources: [repost, { url: 'https://other.example/article', title: '无关新闻' }] };
+    return { sources: query.includes('quality') ? unwanted : official };
+  } };
+  const { runtime } = await makeRuntime(t, { services: { web }, config: quotaConfig(source, {
+    queries: ['Codex primary', 'Codex quality'], openQueries: ['Tibo'], maxResults: 8,
+  }) });
+  const config = await runtime.loadConfig();
+  const research = runtime.desktop.createQuotaSearch(config, {}, { date: TODAY, deadline: NOW.getTime() + 60_000,
+    signal: new AbortController().signal }, []);
+  await research.seed();
+  const urls = research.sources().map((entry) => entry.url);
+  assert.ok(urls.includes(repost.url));
+  assert.ok(urls.includes(official[0].url));
+  assert.equal(urls.length, 8);
+  assert.ok(unwanted.every((entry) => !urls.includes(entry.url)));
+  const card = news.parseQuotaVerdict(JSON.stringify({ announced: false, resetCards: true, confidence: 'high', official: true,
+    evidence: [{ url: repost.url }], summary: '发放重置卡。' }), research.sources(), TODAY, 3);
+  assert.equal(card.resetCards, true);
+  assert.equal(card.official, false);
+});
+
+test('额度监控：无日期或只有常规限额说明的引文无法确认额外重置', () => {
+  const url = 'https://help.openai.com/codex';
+  const answer = JSON.stringify({ announced: true, resetAt: '今天', resetCards: false, confidence: 'high',
+    official: true, summary: '重置。', evidence: [{ url }] });
+  for (const source of [
+    { url, title: 'Codex quota', snippet: 'We will reset all Codex quotas tomorrow.' },
+    { url, title: 'Codex quota reset policy', snippet: 'Your Codex usage resets every five hours.', publishedAt: TODAY },
+    { url, title: 'Codex quota', snippet: 'We will reset the quota tomorrow.', publishedAt: '2026-11-01' },
+  ]) {
+    const verdict = news.parseQuotaVerdict(answer, [source], TODAY, 3);
+    assert.equal(verdict.inconclusive, true);
+    assert.equal(verdict.announced, false);
+  }
+});
+
+test('额度监控：直接验证线索只使用实际文章的日期和原话，并限制额外查询', async (t) => {
+  const url = 'https://press.example/updates';
+  const html = '<script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-11-03T01:00:00Z"}</script>'
+    + '<title>Codex 额度更新</title><article><p>Tibo Sottiaux 说，明天将为所有用户重置 Codex 额度。</p></article>';
+  const source = smallConfig().sources[0];
+  const requests = [];
+  const web = { search: async ({ query }) => { requests.push(query); return { sources: [] }; } };
+  const { runtime } = await makeRuntime(t, { services: { web }, execCurl: makeCurl({ [url]: html }), config: quotaConfig(source) });
+  const research = runtime.desktop.createQuotaSearch(await runtime.loadConfig(), {}, { date: TODAY,
+    deadline: NOW.getTime() + 60_000, signal: new AbortController().signal }, []);
+  assert.equal(await research.verify(url), true);
+  assert.equal(await research.verify('https://press.example/missing'), false);
+  assert.ok(research.sources()[0].publishedAt.startsWith(TODAY));
+  assert.match(research.sources()[0].snippet, /为所有用户/);
+  assert.equal(research.sources()[0].official, false);
+  await research.search('Codex follow-up 1');
+  await research.search('Codex follow-up 1');
+  await research.search('Codex follow-up 2');
+  await research.search('Codex follow-up 3');
+  assert.equal(requests.length, 2);
+});
+
+test('额度监控：默认查询从更新订阅和公开论坛发现新帖，只以首帖正文和创建时间作证', async (t) => {
+  const changelog = 'https://developers.openai.com/codex/changelog/rss.xml';
+  const original = 'https://developers.openai.com/codex/changelog/#reset-test';
+  const forum = 'https://www.cocoloop.cn';
+  const creation = '2026-11-02T07:00:00Z';
+  const topics = [
+    { id: 223, title: 'Codex连续重置额度，Tibo 说明天还会再来一次', created_at: TODAY },
+    { id: 215, title: 'codex 额度今天重置，你用完了吗？', created_at: creation },
+    { id: 110, title: '旧 Codex 额度讨论', created_at: '2026-01-01', bumped_at: TODAY },
+  ];
+  const requests = [];
+  const slowSources = Promise.withResolvers();
+  const execCurl = async (url) => {
+    requests.push(url);
+    if (url === changelog || url.endsWith('/215.json')) await slowSources.promise;
+    const ok = (body) => ({ ok: true, status: 200, body });
+    if (url === changelog) return ok('<rss><channel><item><title>Codex quota update</title><link>' + original + '</link>'
+      + '<description>We will reset limits for all Codex users tomorrow. Extra credits will be granted.</description><pubDate>'
+      + new Date(TODAY).toUTCString() + '</pubDate></item></channel></rss>');
+    if (url.startsWith(forum + '/search.json?')) {
+      assert.match(new URL(url).searchParams.get('q'), /after:2026-10-31.*order:latest_topic/);
+      return ok(JSON.stringify({ topics, posts: topics.map((topic) => ({ topic_id: topic.id, post_number: 2,
+        blurb: '回复在猜测精确时间为 23:59，北京时间。' })) }));
     }
-    return baseStream(request);
+    const match = /\/t\/topic\/(\d+)\.json$/.exec(url);
+    if (match) {
+      const topic = topics.find((item) => item.id === Number(match[1]));
+      return ok(JSON.stringify({ ...topic, post_stream: { posts: [
+        { post_number: 1, cooked: '<p>12 月 3 日 16:00 是上一轮。Tibo: 已经完成。我们明天再次重置，会在 EOD 之前，不给具体钟点。</p>', created_at: topic.created_at },
+        { post_number: 2, cooked: '<p>回复猜测23:59</p>', created_at: TODAY },
+      ] } }));
+    }
+    return { ok: false, status: 404 };
   };
-  const web = { search: async () => ({ sources: Array.from({ length: 8 }, (_, i) => ({ url: 'https://help.openai.com/' + i, title: 't' + i })), truncated: false }) };
-  const source = smallConfig().sources[0];
-  const { runtime } = await makeRuntime(t, {
-    services: { llm, web },
-    execCurl: makeCurl({ [source.url]: makeFeed(2) }),
-    config: smallConfig({ sources: [source], maxItems: 2 }),
-  });
-  const result = await runtime.generate();
-  assert.equal(result.ok, true, result.error);
-  assert.equal(quotaCalls, 2, '应当重试一次');
-  assert.ok(tokens.every((t) => t === 2_400), '重试不降低输出预算');
-  assert.equal(result.digest.quota.verdict.announced, true);
+  const { runtime } = await makeRuntime(t, { execCurl, config: quotaConfig(smallConfig().sources[0]) });
+  const research = runtime.desktop.createQuotaSearch(await runtime.loadConfig(), null,
+    { date: TODAY, deadline: NOW.getTime() + 60_000, signal: new AbortController().signal }, []);
+  const seed = research.seed();
+  let timer;
+  try {
+    const stalled = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('已读到的预告仍在等待其他来源')), 1_000); });
+    const early = await Promise.race([research.priority(), stalled]);
+    assert.ok(early.some((entry) => entry.url === forum + '/t/topic/223'));
+  } finally {
+    clearTimeout(timer);
+    slowSources.resolve();
+    await seed;
+  }
+  assert.equal(research.discoveryUrls().length, 2);
+  assert.equal(requests.filter((url) => url === changelog).length, 1);
+  const report = research.report();
+  assert.deepEqual(report.coverage.map((entry) => [entry.channel, entry.ok, entry.matched]),
+    [['openai-changelog', true, 1], ['cocoloop', true, 2]]);
+  const source = report.sources.find((item) => item.url === forum + '/t/topic/215');
+  assert.ok(source.publishedAt.startsWith('2026-11-02'));
+  assert.match(source.snippet, /Tibo.*EOD/i);
+  assert.doesNotMatch(source.snippet, /23:59/);
+  assert.equal(source.official, false);
+  assert.ok(!requests.some((url) => url.includes('news.google.com')));
+  assert.ok(!report.sources.some((entry) => entry.url.endsWith('/110')));
+  const model = { announced: true, resetCards: false, resetAt: '明天 23:59 北京时间', official: true, confidence: 'high',
+    summary: 'Tibo 宣布北京时间 23:59 重置。', evidence: [{ url: source.url }] };
+  const verdict = news.parseQuotaVerdict(JSON.stringify(model), report.sources, TODAY, 3);
+  assert.equal(verdict.announced, true);
+  assert.equal(verdict.official, false);
+  assert.match(verdict.resetAt, /2026-11-03.*EOD/);
+  assert.doesNotMatch(verdict.summary + verdict.resetAt, /23:59|北京时间/);
 });
 
-test('额度监控：标题没提 Tibo 但正文提了，也算命中转发', async (t) => {
-  const web = {
-    search: async ({ query }) => (
-      query.includes('Tibo')
-        ? { sources: [{ url: 'https://bbs.example/t/27308', title: 'codex 额度今天重置，你蹬完了嘛？', snippet: '' }], truncated: false }
-        : { sources: [], truncated: false }
-    ),
-  };
-  const articleHtml = '<article><p>' + 'Tibo：传播花了更长一段时间，但已经全部完成。明天我们会再次重置。'.repeat(6) + '</p></article>';
-  const llm = makeLlm({
-    filter: (prompt) => (String(prompt).includes('重置')
-      ? JSON.stringify({ announced: true, resetAt: 'EOD 之前', resetCards: false, official: false, confidence: 'medium', summary: '转述自 Tibo：明天会再次重置，时间在 EOD 之前', evidence: [] })
-      : filterJson(prompt, () => true)),
-  });
-  const source = smallConfig().sources[0];
-  const { runtime } = await makeRuntime(t, {
-    services: { llm, web },
-    execCurl: (url) => {
-      if (url === source.url) return Promise.resolve({ ok: true, status: 200, body: makeFeed(2), error: '' });
-      if (url === 'https://bbs.example/t/27308') return Promise.resolve({ ok: true, status: 200, body: articleHtml, error: '' });
-      return Promise.resolve({ ok: false, status: 404, body: '', error: 'HTTP 404' });
-    },
-    config: smallConfig({ sources: [source], maxItems: 2 }),
-  });
-  const result = await runtime.generate();
-  assert.equal(result.ok, true, result.error);
-  assert.ok(
-    result.digest.quota.sources.some((s) => s.url === 'https://bbs.example/t/27308'),
-    '正文提到 Tibo 的站外帖子应被保留',
-  );
-  assert.equal(result.digest.quota.verdict.announced, true);
+test('额度监控：旧版默认检索词分别升级，用户修改过的检索词保留', () => {
+  const oldSites = ['site:help.openai.com codex usage limit reset', 'site:openai.com codex reset',
+    'site:community.openai.com codex usage limit reset', 'site:x.com/OpenAI codex reset', 'site:reddit.com codex usage limit reset'];
+  const olderSites = ['OpenAI Codex 重置额度 官方', 'OpenAI Codex 用量 重置卡', 'site:help.openai.com Codex usage limit reset',
+    'OpenAI Codex reset limit announcement'];
+  const oldPerson = ['codex 额度 重置 Tibo', 'codex 额度重置 今天', 'Tibo Codex 重置', 'Tibo Codex reset limit', 'Tibo Sottiaux Codex 额度'];
+  const stock = news.defaultConfig().quotaWatch;
+  for (const queries of [oldSites, olderSites]) {
+    assert.deepEqual(news.coerceConfig({ quotaWatch: { queries, openQueries: oldPerson } }).quotaWatch.queries, stock.queries);
+  }
+  const custom = news.coerceConfig({ quotaWatch: { queries: [oldSites[2]], openQueries: oldPerson.map((q) => q.toLowerCase()) } }).quotaWatch;
+  assert.deepEqual(custom.queries, [oldSites[2]]);
+  assert.deepEqual(custom.openQueries, stock.openQueries);
+  assert.deepEqual(news.coerceConfig({ quotaWatch: { queries: oldSites, openQueries: ['my Codex quotes'] } }).quotaWatch.openQueries, ['my Codex quotes']);
 });
 
-test('额度监控：没有可信来源时明确标 noSources，而不是当作「没有公告」', async (t) => {
-  const web = { search: async () => ({ sources: [], truncated: false }) };
-  const source = smallConfig().sources[0];
-  const { runtime } = await makeRuntime(t, {
-    services: { llm: makeLlm(), web },
-    execCurl: (url) => (url === source.url
-      ? Promise.resolve({ ok: true, status: 200, body: makeFeed(2), error: '' })
-      : Promise.resolve({ ok: false, status: 404, body: '', error: 'HTTP 404' })),
-    config: smallConfig({ sources: [source], maxItems: 2 }),
-  });
-  const result = await runtime.generate();
-  assert.equal(result.ok, true, result.error);
-  assert.equal(result.digest.quota.verdict.noSources, true);
-  assert.equal(result.digest.quota.verdict.confidence, 'none');
-  assert.ok(result.digest.errors.some((line) => /没有可信来源/.test(line)));
+test('额度监控：周期性规则、旧事和无日期转述不能触发新预告，即使取消回溯上限', () => {
+  const url = 'https://openai.com/index/codex';
+  const answer = JSON.stringify({ announced: true, resetCards: false, resetAt: '今天', confidence: 'high',
+    official: true, summary: '重置', evidence: [{ url }] });
+  for (const source of [
+    { url, title: 'Codex usage', snippet: 'The weekly limits reset automatically for everyone.', publishedAt: TODAY },
+    { url, title: 'Codex quota', snippet: 'We reset Codex limits every five hours.', publishedAt: TODAY },
+    { url, title: 'Codex quota', snippet: 'We reset all limits yesterday, this has completed.', publishedAt: TODAY },
+    { url, title: 'Codex quota', snippet: 'Our team will reset Codex limits tomorrow.' },
+  ]) {
+    const verdict = news.parseQuotaVerdict(answer, [source], TODAY, 0);
+    assert.equal(verdict.inconclusive, true);
+    assert.equal(verdict.announced, false);
+  }
 });
 
-test('额度监控：白名单外的结果被丢弃，人物查询只留提到 Tibo 的转发', async (t) => {
-  const seenPrompts = [];
-  const llm = makeLlm({
-    filter: (prompt) => {
-      if (String(prompt).includes('重置')) {
-        seenPrompts.push(String(prompt));
-        return JSON.stringify({ announced: true, resetAt: '', resetCards: true, official: false, confidence: 'medium', summary: '转述自 Tibo：发了一张重置卡', evidence: [] });
-      }
-      return filterJson(prompt, () => true);
-    },
-  });
-  const web = {
-    search: async ({ query }) => {
-      if (query.includes('Tibo')) {
-        return {
-          sources: [
-            { url: 'https://someblog.example/post', title: 'Tibo just announced a Codex reset card', snippet: '截图显示 Tibo 说重置' },
-            { url: 'https://otherblog.example/x', title: '无关新闻', snippet: '和额度无关' },
-          ],
-          truncated: false,
-        };
-      }
+test('额度监控：实际重定向别名只引用最终正文，归档使用核实过的最终链接', async (t) => {
+  const alias = 'https://press.example/short';
+  const canonical = 'https://openai.com/index/codex-extra';
+  const source = smallConfig().sources[0];
+  const execCurl = makeCurl({ [alias]: () => ({ ok: false, status: 301, redirect: canonical }),
+    [canonical]: '<meta property="article:published_time" content="' + TODAY + '"><title>Codex usage update</title>'
+      + '<article><p>We will reset Codex usage limits tomorrow.</p></article>' });
+  const { runtime } = await makeRuntime(t, { execCurl, config: quotaConfig(source) });
+  const research = runtime.desktop.createQuotaSearch(await runtime.loadConfig(), null, { date: TODAY,
+    deadline: NOW.getTime() + 60_000, signal: new AbortController().signal }, []);
+  assert.equal(await research.verify(alias), true);
+  const records = research.sources();
+  assert.equal(records[0].requestedUrl, alias);
+  const verdict = news.parseQuotaVerdict(JSON.stringify({ announced: true, resetCards: false, confidence: 'high',
+    official: true, summary: '已预告。', evidence: [{ url: alias }] }), records, TODAY, 3);
+  assert.equal(verdict.announced, true);
+  assert.equal(verdict.evidence[0].url, canonical);
+});
+
+test('额度监控：模型只引背景说明时，已查到的近期明确预告仍作为待核实线索保留', () => {
+  const denial = { url: 'https://openai.com/index/codex-policy', title: 'Codex usage update',
+    snippet: 'No reset is planned for last week’s event.', publishedAt: TODAY };
+  const upcoming = { url: 'https://openai.com/index/codex-reset', title: 'Codex usage announcement',
+    snippet: 'We will reset limits for all Codex users tomorrow.', publishedAt: TODAY };
+  const verdict = news.parseQuotaVerdict(JSON.stringify({ announced: false, resetCards: false, official: true, confidence: 'high',
+    summary: '没有公告。', evidence: [{ url: denial.url }] }), [denial, upcoming], TODAY, 3);
+  assert.equal(verdict.inconclusive, true);
+  assert.ok(verdict.evidence.some((entry) => entry.url === upcoming.url));
+});
+
+test('额度监控：同一更新页的两个公告片段各自绑定实际引文', () => {
+  const base = 'https://developers.openai.com/codex/changelog/';
+  const reset = { url: base + '#extra-reset', title: 'Codex quota update', snippet: 'We will reset Codex limits tomorrow.', publishedAt: TODAY };
+  const card = { url: base + '#credit-launch', title: 'Codex credits', snippet: 'We have granted additional Codex credits.', publishedAt: TODAY };
+  const answer = (url) => JSON.stringify({ announced: true, resetCards: false, resetAt: '明天', confidence: 'high',
+    summary: '预告明天重置。', official: true, evidence: [{ url }] });
+  assert.equal(news.parseQuotaVerdict(answer(card.url), [reset, card], TODAY, 3).inconclusive, true);
+  const valid = news.parseQuotaVerdict(answer(reset.url), [reset, card], TODAY, 3);
+  assert.equal(valid.announced, true);
+  assert.equal(valid.evidence[0].url, reset.url);
+});
+
+test('额度监控：模型把重置和发卡混在一起时，只保留有原文支持的那一项', () => {
+  const url = 'https://openai.com/index/codex-quota-update';
+  const model = JSON.stringify({ announced: true, resetCards: true, confidence: 'high', resetAt: '明天',
+    summary: '明天重置，并发放重置卡。', evidence: [{ url, note: '明天重置，并发放重置卡。' }] });
+  const source = { url, title: 'Codex usage announcement', publishedAt: TODAY };
+  const verdictFor = (snippet) => news.parseQuotaVerdict(model, [{ ...source, snippet }], TODAY, 3);
+  const reset = verdictFor('We will reset limits for all Codex users tomorrow.');
+  assert.equal(reset.announced, true);
+  assert.equal(reset.resetCards, false);
+  assert.equal(reset.official, true);
+  assert.doesNotMatch(reset.summary + reset.evidence[0].note, /重置卡/);
+  const card = verdictFor('We have granted additional Codex credits.');
+  assert.equal(card.announced, false);
+  assert.equal(card.resetCards, true);
+  assert.equal(card.resetAt, '');
+  assert.doesNotMatch(card.summary + card.evidence[0].note, /明天/);
+});
+
+test('额度监控：日报只有过期新闻时仍须独立判读当天的新预告', async (t) => {
+  const source = smallConfig().sources[0];
+  const url = 'https://openai.com/index/codex-quota-test';
+  const web = { search: async () => ({ sources: [{ url, title: 'Codex quota reset announcement',
+    snippet: 'We will reset Codex usage limits tomorrow.', publishedAt: TODAY }] }) };
+  const llm = makeLlm({ filter: () => JSON.stringify({ announced: true, resetCards: false,
+    official: true, confidence: 'high', resetAt: '明天', summary: '已预告重置。', evidence: [{ url }] }) });
+  const { runtime } = await makeRuntime(t, { services: { llm, web }, execCurl: makeCurl({ [source.url]: makeFeed(1) }),
+    config: smallConfig({ maxAgeDays: 1, sources: [source], quotaWatch: { enabled: true } }) });
+  const { digest } = await runtime.generate();
+  assert.equal(digest.filterMode, 'no-candidates');
+  assert.equal(digest.quota?.verdict?.announced, true, '空候选日报也要核查预告');
+});
+
+test('额度监控：没有可核查引用的模型输出不能触发重置提醒', () => {
+  const verdict = news.parseQuotaVerdict(JSON.stringify({ announced: true, resetCards: true,
+    official: true, confidence: 'high', summary: '官方明天重置', evidence: [{ url: 'https://openai.com/missing' }] }),
+  [{ url: 'https://help.openai.com/article' }]);
+  assert.equal(verdict.announced, false);
+  assert.equal(verdict.resetCards, false);
+  assert.equal(verdict.official, false);
+});
+
+test('谈论别人为什么发重置帖的评论不能支撑预告，待核实的转述可显示原文', () => {
+  const url = 'https://www.cocoloop.cn/t/topic/123';
+  const source = { url, title: '为什么 Codex 一重置就喜欢到处发？', repost: true, publishedAt: TODAY,
+    snippet: 'Tibo 一重置就马上有人发帖，我很好奇发帖的人为什么这么做。' };
+  const text = JSON.stringify({ announced: true, resetCards: false, confidence: 'medium', evidence: [{ url }] });
+  const verdict = news.parseQuotaVerdict(text, [source], TODAY);
+  assert.equal(verdict.announced, false);
+  assert.equal(verdict.inconclusive, true);
+  const quoted = { ...source, snippet: 'Tibo 原话称明天会再次重置 Codex 额度。' };
+  const markdown = news.buildMarkdown({ date: TODAY, items: [], quota: { verdict, sources: [quoted] } });
+  assert.match(markdown, /发现近期社区转述，预告仍待核实/);
+  assert.match(markdown, /原文摘录.*明天会再次重置/);
+});
+
+test('定时日报和手动刷新各启动新的搜索 Agent，历史读取不启动，搜索与 RSS 并行', { timeout: 3000 }, async (t) => {
+  const sessions = [];
+  const messages = [];
+  const custom = 'OpenAI Codex reset tomorrow announcement';
+  const url = 'https://openai.com/index/codex-november-announcement';
+  const firstCreated = Promise.withResolvers();
+  const finishFeed = Promise.withResolvers();
+  let now = NOW;
+  t.after(() => finishFeed.resolve());
+  const agents = {
+    async create(options) {
+      const session = { id: options.sessionId, disposed: 0 };
+      sessions.push(session);
+      let tool, work;
+      options.setup({ systemPrompt: { section: (spec) => { session.promptOverride = spec; } }, tools: {
+        restrict: (filter) => { session.filter = filter; },
+        register: (definition) => { tool = definition; },
+      } });
+      firstCreated.resolve();
       return {
-        sources: [
-          { url: 'https://baike.baidu.com/openai', title: 'OpenAI_百度百科' },
-          { url: 'https://help.openai.com/reset', title: 'Codex reset policy' },
-        ],
-        truncated: false,
+        agent: {
+          followup(message) {
+            messages.push(message);
+            work = tool.execute({ query: custom }, { signal: options.signal }).then((result) => {
+              session.result = result;
+            });
+          },
+          whenIdle: () => work,
+          session: { deriveMessages: () => [{ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({
+            announced: true, resetAt: '2026-11-04', resetCards: false, official: true,
+            confidence: 'high', summary: 'OpenAI 预告 11 月 4 日为用户重置 Codex 额度。', evidence: [{ url, note: '原文' }],
+          }) }] }] },
+        },
+        async dispose() { session.disposed++; },
       };
     },
   };
+  const web = { search: async ({ query }) => ({ sources: query.includes(custom) ? [{
+    url, title: 'OpenAI will reset Codex limits for everyone on November 4',
+    snippet: 'We will reset all Codex usage limits on November 4, 2026.', publishedAt: NOW.toISOString(),
+  }] : [] }) };
   const source = smallConfig().sources[0];
   const { runtime } = await makeRuntime(t, {
-    services: { llm, web },
-    execCurl: makeCurl({ [source.url]: makeFeed(2) }),
-    config: smallConfig({ sources: [source], maxItems: 2 }),
+    now: () => now,
+    services: { agents, web, llm: makeLlm() },
+    execCurl: makeCurl({ [source.url]: async () => {
+      await finishFeed.promise;
+      return { ok: true, status: 200, body: makeFeed(1) };
+    } }),
+    config: smallConfig({ maxAgeDays: 1, sources: [source], quotaWatch: { enabled: true, queries: ['Codex seed'], openQueries: [] } }),
   });
-  const result = await runtime.generate();
-  assert.equal(result.ok, true, result.error);
-  const urls = result.digest.quota.sources.map((s) => s.url);
-  assert.ok(!urls.some((u) => u.includes('baike.baidu.com')), '白名单外的百科页应被丢弃');
-  assert.ok(urls.includes('https://help.openai.com/reset'), '官方域名保留');
-  assert.ok(urls.includes('https://someblog.example/post'), '提到 Tibo 的转发即使不在白名单也保留');
-  assert.ok(!urls.includes('https://otherblog.example/x'), '没提到 Tibo 的站外结果丢弃');
-  assert.ok(seenPrompts.some((p) => /Tibo/.test(p)), '判读 prompt 要提到 Tibo 口径');
+  const scheduled = runtime.tick();
+  await firstCreated.promise;
+  finishFeed.resolve();
+  const first = await scheduled;
+  assert.equal(first.digest.filterMode, 'no-candidates');
+  assert.equal(first.digest.quota.mode, 'harness-agent');
+  assert.equal(first.digest.quota.verdict.announced, true);
+  assert.match(sessions[0].result, /November 4/);
+  assert.deepEqual(sessions[0].filter, { allow: [] });
+  assert.deepEqual(sessions[0].promptOverride, { name: news.SECTION_NAME, order: news.SECTION_ORDER, text: '' });
+  assert.match(runtime.promptText(), /Codex|额度监控/);
+  await runtime.readDigest(first.digest.date);
+  assert.equal((await runtime.tick()).skipped, 'exists');
+  assert.equal(sessions.length, 1);
+  const second = await runtime.generate();
+  assert.equal(second.digest.quota.mode, 'harness-agent');
+  assert.notEqual(first.digest.quota.sessionId, second.digest.quota.sessionId);
+  assert.deepEqual(sessions.map((s) => s.disposed), [1, 1]);
+  assert.equal(messages.length, 2);
+  now = new Date(2026, 10, 4, 9);
+  const nextDay = await runtime.tick();
+  assert.equal(nextDay.digest.quota.previouslyReportedOn, first.digest.date);
+  assert.match(nextDay.digest.markdown, /依据相同/);
+  assert.equal(sessions.length, 3, '旧预告仍在窗口内也要启动新的调查');
+});
+
+test('独立 Agent 卡住时按时归档日报并释放会话', async (t) => {
+  const active = Promise.withResolvers();
+  const disposed = Promise.withResolvers();
+  const agents = { create: async () => ({
+    agent: {
+      followup() { active.resolve(); },
+      whenIdle: () => new Promise(() => {}),
+    },
+    async dispose() { disposed.resolve(); },
+  }) };
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, {
+    services: { agents, web: { search: async () => ({ sources: [] }) } },
+    execCurl: makeCurl({ [source.url]: makeFeed(1) }),
+    config: smallConfig({ maxAgeDays: 1, budgetMinutes: 1, sources: [source], quotaWatch: { enabled: true } }),
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const work = runtime.generate();
+  await active.promise;
+  t.mock.timers.tick(60_001);
+  const { digest } = await work;
+  await disposed.promise;
+  assert.equal(digest.quota.verdict.inconclusive, true);
+  assert.match(digest.errors.join(' '), /额度核查超时/);
+  assert.ok(await runtime.hasDigest(TODAY));
+});
+
+test('不支持推理档的模型重试后仍能返回完整的筛选结果', async (t) => {
+  const llm = makeLlm();
+  const stream = llm.stream;
+  let rejected = 0;
+  llm.stream = (request) => {
+    if (request.reasoningEffort) {
+      rejected++;
+      throw new Error('unsupported reasoning effort');
+    }
+    return stream(request);
+  };
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, { services: { llm }, execCurl: makeCurl({ [source.url]: makeFeed(3) }),
+    config: smallConfig({ sources: [source] }) });
+  const { digest } = await runtime.generate();
+  assert.equal(rejected, 1);
+  assert.equal(digest.filterMode, 'llm');
+  assert.equal(digest.totals.kept, 2);
 });
 
 test('额度监控：关掉时不去检索，也没有 quota 字段', async (t) => {

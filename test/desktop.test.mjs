@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRuntime, digestId, localDateString, parseFeed, summaryCacheKey } from '../index.js';
 import { runCommand } from '../desktop/skills/daily-ai-news/scripts/news.mjs';
+import { investigateDesktopQuota } from '../desktop/skills/daily-ai-news/scripts/quota-agent.mjs';
 
 const feed = { id: 'lab', name: '实验室', type: 'rss', url: 'https://lab.example/feed?token=fixture-secret', enabled: true };
 const paper = 'https://arxiv.org/abs/2601.01234';
@@ -25,11 +26,12 @@ const xml = '<rss><channel>' + [
 
 const writeJSON = (file, value) => fs.writeFile(file, JSON.stringify(value));
 
-async function setup(t, config = {}, readRelease = () => '<article><p>' + article + '</p></article>') {
+async function setup(t, config = {}, readRelease = () => '<article><p>' + article + '</p></article>', options = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'desktop-news-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await writeJSON(path.join(root, 'config.json'), {
-    sources: [feed], interests: '关心推理成本与开放权重', exploreRatio: 0, proxy: 'direct', ...config,
+    sources: [feed], interests: '关心推理成本与开放权重', exploreRatio: 0, proxy: 'direct',
+    quotaWatch: { enabled: false }, ...config,
   });
   await writeJSON(path.join(root, 'feedback.json'), { profile: { text: '优先有实测数据的发布' } });
   const calls = [];
@@ -37,12 +39,15 @@ async function setup(t, config = {}, readRelease = () => '<article><p>' + articl
   const runtime = () => createRuntime({
     root, now: () => now, execCurl: async (url) => {
       calls.push(url);
-      const body = url === feed.url ? xml : url === release ? readRelease() : '';
+      const body = url === feed.url ? xml : url === release ? readRelease() : await options.readPage?.(url);
       return { ok: Boolean(body), body, status: body ? 200 : 404, error: body ? '' : 'HTTP 404' };
     },
   });
   // 每步都创建一个新运行时，对应技能实际启动的不同 Node 进程。
-  return { root, calls, runtime, setDate: (date) => { now = date; }, cmd: (...args) => runCommand(args, runtime()) };
+  return {
+    root, calls, runtime, setDate: (date) => { now = date; },
+    cmd: (...args) => runCommand(args, runtime(), undefined, { runQuotaAgent: options.runQuotaAgent }),
+  };
 }
 
 function verdicts(count, keep = true) {
@@ -57,6 +62,143 @@ async function submit(env, stage, decisions) {
 async function materials(stage) {
   return (await fs.readFile(stage.materials, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
 }
+
+const announcement = 'https://openai.com/index/codex-special-reset/';
+const quotaQuery = 'Codex extra reset OpenAI announcement';
+function quotaEvents(sessionId, { url = announcement, searched = true, complete = true } = {}) {
+  const verdict = {
+    announced: true, resetAt: day, resetCards: false, official: true, confidence: 'high',
+    summary: 'OpenAI 宣布今天为 Codex 用户额外重置额度。', evidence: [{ url, note: '原始公告' }],
+  };
+  const events = [{ type: 'thread.started', thread_id: sessionId }, { type: 'turn.started' }];
+  if (searched) events.push({ type: 'item.completed', item: { type: 'web_search', query: quotaQuery, action: { type: 'search', queries: [quotaQuery] } } });
+  events.push({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(verdict) } });
+  if (complete) events.push({ type: 'turn.completed' });
+  return { stdout: events.map((event) => JSON.stringify(event)).join('\n') };
+}
+
+test('每次真正生成桌面日报都会并行启动新额度调查，核实原文后随这一期归档', async (t) => {
+  const feedStarted = Promise.withResolvers();
+  const investigationStarted = Promise.withResolvers();
+  let runs = 0;
+  const page = '<head><title>OpenAI announces extra Codex quota reset today</title>'
+    + '<meta property="article:published_time" content="' + morning.toISOString() + '"></head>'
+    + '<article><p>' + ('Today we are resetting usage limits for everyone using Codex as a one-time extra reset. ').repeat(4) + '</p></article>';
+  const options = {
+    readPage: (url) => url === announcement ? page : '',
+    runQuotaAgent: async ({ prompt, signal }) => {
+      assert.match(prompt, new RegExp(day));
+      assert.match(prompt, /联网搜索/);
+      assert.doesNotMatch(prompt, /fixture-secret/);
+      assert.equal(signal.aborted, false);
+      investigationStarted.resolve();
+      await feedStarted.promise;
+      return quotaEvents('fresh-thread-' + ++runs);
+    },
+  };
+  const env = await setup(t, { quotaWatch: { enabled: true } }, undefined, options);
+  const first = env.runtime();
+  const collect = first.desktop.collectCandidates;
+  first.desktop.collectCandidates = async (...args) => {
+    feedStarted.resolve();
+    await investigationStarted.promise;
+    return collect(...args);
+  };
+  const stage = await runCommand(['prepare'], first, undefined, options);
+  const selected = await submit(env, stage, verdicts(2));
+  await writeJSON(selected.summaries, (await materials(selected)).map(({ id }) => ({ id, summary: '新闻摘要' })));
+  await env.cmd('finish', selected.selection);
+  const initial = await first.readDigest(day);
+  const watch = initial.quota;
+  assert.equal(watch.mode, 'codex-agent');
+  assert.equal(watch.sessionId, 'fresh-thread-1');
+  assert.equal(watch.checkedAt, morning.toISOString());
+  assert.ok(watch.queries.includes(quotaQuery));
+  assert.equal(watch.verdict.announced, true);
+  assert.equal(watch.verdict.official, true);
+  assert.equal(watch.verdict.evidence[0].url, announcement);
+  assert.ok(env.calls.includes(announcement), '需要从真实网页抓取出处，而非信任模型附带的日期和链接');
+  assert.match(await env.cmd('read'), /codex-special-reset/);
+  assert.equal((await env.cmd('prepare')).status, 'ready');
+  assert.equal(runs, 1);
+  const refresh = await env.cmd('prepare', '--refresh');
+  await submit(env, refresh, verdicts(2));
+  assert.equal((await first.readDigest(day)).quota.sessionId, 'fresh-thread-2');
+  assert.equal((await env.cmd('finish', selected.selection)).superseded, true);
+  assert.equal(runs, 2);
+});
+
+test('桌面调查无搜索、无完整结论、无 CLI 或引用不实均无法确认；空新闻日仍运行', async (t) => {
+  const missing = 'https://openai.com/index/missing-reset';
+  const responses = [
+    quotaEvents('unchecked', { searched: false }),
+    quotaEvents('unfinished', { complete: false }),
+    { stdout: '', issue: '本机找不到 Codex CLI' },
+    quotaEvents('invented', { url: missing }),
+  ];
+  const env = await setup(t, { quotaWatch: { enabled: true } }, undefined, {
+    runQuotaAgent: async () => responses.shift(),
+  });
+  env.setDate(new Date(2026, 10, 25, 9)); // RSS 合法，但两篇新闻都已超过保留期。
+  const reasons = [/联网搜索/, /完整结论/, /找不到 Codex CLI/, /来源|核实|确认/];
+  for (const [i, reason] of reasons.entries()) {
+    const stage = await env.cmd('prepare', '--refresh');
+    assert.equal(stage.status, 'ready');
+    const digest = await env.runtime().readDigest(stage.date);
+    assert.equal(digest.filterMode, 'no-candidates');
+    assert.equal(digest.quota.verdict.inconclusive, true);
+    assert.equal(digest.quota.verdict.announced, false);
+    if (i < 3) assert.equal(digest.quota.verdict.noSources, undefined, '核查中断应与查完之后没找到可信来源区分');
+    assert.match(digest.quota.verdict.summary, reason);
+  }
+  assert.ok(env.calls.includes(missing));
+  assert.equal(responses.length, 0);
+});
+
+test('桌面抓取失败会取消同时运行的额度调查；监控停用不会创建会话', async (t) => {
+  let attempts = 0, cancelled = false;
+  const ignored = Promise.withResolvers();
+  t.after(() => ignored.resolve({}));
+  const runQuotaAgent = ({ signal }) => {
+    attempts++;
+    signal.addEventListener('abort', () => { cancelled = true; }, { once: true });
+    return ignored.promise;
+  };
+  const env = await setup(t, { quotaWatch: { enabled: true }, sources: [{ ...feed, url: 'https://broken.example/rss' }] }, undefined, { runQuotaAgent });
+  await assert.rejects(env.cmd('prepare'), /没有抓到/);
+  assert.equal(attempts, 1);
+  assert.equal(cancelled, true);
+  await env.runtime().saveConfigPatch({ sources: [feed], quotaWatch: { enabled: false } });
+  await submit(env, await env.cmd('prepare'), verdicts(2, false));
+  assert.equal((await env.runtime().readDigest(day)).quota, undefined);
+  assert.equal(attempts, 1);
+});
+
+test('桌面调查已启动但超时，保留本次会话、查询和独立取得的公开线索', async (t) => {
+  const env = await setup(t, { quotaWatch: { enabled: true }, budgetMinutes: 1 });
+  const runtime = env.runtime();
+  const config = await runtime.loadConfig();
+  const source = { url: announcement, title: 'Codex quota report', publishedAt: morning.toISOString() };
+  runtime.desktop.now = () => new Date(+morning + 59_970);
+  runtime.desktop.createQuotaSearch = () => ({
+    seed: async () => {}, priority: async () => [source], discoveryUrls: () => [], sources: () => [source],
+    report: () => ({ topic: config.quotaWatch.topic, queries: [], sources: [source], dropped: 0 }),
+  });
+  const hung = Promise.withResolvers();
+  const timer = setTimeout(() => hung.resolve({}), 1_000);
+  t.after(() => { clearTimeout(timer); hung.resolve({}); });
+  const outcome = await investigateDesktopQuota(runtime, config, { date: day, at: morning }, new AbortController().signal, [], ({ onLine }) => {
+    onLine(JSON.stringify({ type: 'thread.started', thread_id: 'live-session' }));
+    onLine(JSON.stringify({ type: 'item.completed', item: { type: 'web_search', query: quotaQuery } }));
+    return hung.promise;
+  });
+  assert.equal(outcome.sessionId, 'live-session');
+  assert.deepEqual(outcome.queries, [quotaQuery]);
+  assert.deepEqual(outcome.sources, [source]);
+  assert.match(outcome.verdict.summary, /超过本轮时限/);
+  assert.equal(outcome.verdict.noSources, undefined);
+  assert.equal(outcome.verdict.inconclusive, true);
+});
 
 test('桌面聊天分步筛选和总结，共享 Harness 的偏好、归档读取、去重与刷新', async (t) => {
   const env = await setup(t);

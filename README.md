@@ -37,6 +37,12 @@ codex plugin add dsh-news@dsh-news-plugins
 
 用 ChatGPT 账户登录时，当前聊天的模型直接完成筛选和摘要，计入相应的套餐用量，无需配置模型 API 密钥。Harness 定时任务仍使用其宿主配置的模型。单独调用 OpenAI API 适用 API 平台计费，部分符合条件的 Pro 和 Business 订阅可领取独立的 API 赠金。 [Work 与 Codex 的用量说明](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex) · [API 赠金说明](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
 
+## Codex 额度预告
+
+生成日报或手动重新生成时，额度核查会与新闻抓取同时开始。Harness 为每次更新创建独立的搜索 Agent，使用简报的主模型。桌面版用已登录的本地 Codex CLI 开启临时联网会话。打开已有日报会直接读取当时的核查结果。
+
+简报顶部给出近期重置预告或重置卡的来源链接，并标明官方发布或社区转述。常规五小时及每周用量刷新不属于提醒范围。搜索服务不可用、材料不足或核查超时会显示在日报里。可在「设置 → 每日简报 → 额度监控」关闭或修改检索词。
+
 ## 开发
 
 ```bash

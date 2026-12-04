@@ -95,6 +95,42 @@ test('客户端：三个槽位都能注册', () => {
   assert.deepEqual(Object.keys(store).sort(), ['main', 'settings.section', 'sidebar.panellist'])
 })
 
+test('额度卡片显示实际引用，区分社区转述和证据不足', async () => {
+  const url = 'https://www.cocoloop.cn/t/topic/123'
+  const quota = { checkedAt: new Date().toISOString(), mode: 'harness-agent', verdict: {
+    announced: true, resetAt: '明天', resetCards: false, official: false, confidence: 'medium',
+    summary: '转述自 Tibo', evidence: [{ url, note: '社区原帖' }],
+  } }
+  const today = new Date()
+  const date = [today.getFullYear(), String(today.getMonth() + 1).padStart(2, '0'), String(today.getDate()).padStart(2, '0')].join('-')
+  const { React, store } = loadModule(() => ({ ...state, digest: { ...digest, date, quota } }))
+  const render = () => { React.__begin(); return store.main.comp({}) }
+  render()
+  React.__runEffects()
+  await new Promise(setImmediate)
+  function find(node, predicate) {
+    if (!node || typeof node !== 'object') return
+    if (predicate(node)) return node
+    for (const child of node.children || []) {
+      const match = find(child, predicate)
+      if (match) return match
+    }
+  }
+  const card = find(render(), (node) => node.type?.name === 'QuotaWatch')
+  assert.ok(card)
+  const tree = card.type(card.props)
+  assert.match(JSON.stringify(tree), /社区转述重置预告/)
+  assert.match(JSON.stringify(tree), /依据 1 条/)
+  assert.equal(find(tree, (node) => node.type === 'a').props.href, url)
+  const unknown = card.type({ quota: { ...quota, sources: [{ title: '待核查的报道', url, snippet: '原帖所引发言' }], verdict: {
+    announced: false, resetCards: false, inconclusive: true, confidence: 'none', evidence: [],
+  } } })
+  assert.match(JSON.stringify(unknown), /本次核查未能确认/)
+  assert.match(JSON.stringify(unknown), /待核实的线索/)
+  assert.match(JSON.stringify(unknown), /原帖所引发言/)
+  assert.doesNotMatch(JSON.stringify(unknown), /今日无官方公告/)
+})
+
 test('客户端：重新生成后显示进行中，轮询结束后读取当天结果', async (t) => {
   const requests = []
   let finished = false

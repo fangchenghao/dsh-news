@@ -1000,23 +1000,38 @@ function isFallbackMode(mode) {
 
 function QuotaWatch(props) {
   const quota = props.quota
-  if (!quota || !quota.verdict) return null
-  const v = quota.verdict
-  return h('div', { className: 'rssnews_quota' + (v.announced || v.resetCards ? ' is-hot' : '') },
+  if (!quota) return null
+  const v = quota.verdict || {}
+  const evidence = Array.isArray(v.evidence) ? v.evidence.filter((e) => /^https?:\/\//i.test(e && e.url)) : []
+  const leads = !evidence.length && v.inconclusive && Array.isArray(quota.sources)
+    ? quota.sources.filter((e) => /^https?:\/\//i.test(e && e.url)).slice(0, 3) : []
+  const supported = !v.inconclusive && !v.noSources && evidence.length > 0 && (v.announced || v.resetCards)
+  const hot = supported && !quota.previouslyReportedOn
+  const headline = quota.headline || (v.noSources ? '未找到可信来源'
+    : (!quota.verdict || v.inconclusive || v.confidence === 'none' || ((v.announced || v.resetCards) && !supported)) ? '本次核查未能确认'
+    : v.announced ? ((v.official ? '官方已预告重置' : '社区转述重置预告') + (v.resetAt ? ' · ' + v.resetAt : ''))
+    : v.resetCards ? '有重置卡消息' : '本次检索未发现新的重置预告')
+  return h('div', { className: 'rssnews_quota' + (hot ? ' is-hot' : '') },
     h('div', { className: 'rssnews_quotaHead' },
       h('span', { className: 'rssnews_quotaTopic' }, quota.topic || '额度监控'),
-      h('span', { className: 'rssnews_quotaBadge' + (v.announced ? ' is-hot' : '') },
-        v.noSources
-          ? '未找到可信来源'
-          : (v.announced ? (v.resetAt || '已预告重置') : '今日无官方公告')),
-      v.resetCards ? h('span', { className: 'rssnews_quotaBadge is-hot' }, '有重置卡') : null
+      h('span', { className: 'rssnews_quotaBadge' + (hot ? ' is-hot' : '') }, headline),
+      supported && v.announced && v.resetCards ? h('span', { className: 'rssnews_quotaBadge' + (hot ? ' is-hot' : '') }, '有重置卡') : null
     ),
-    v.summary ? h('div', { className: 'rssnews_quotaBody' }, v.summary) : null,
+    v.summary && (supported || (!v.announced && !v.resetCards)) ? h('div', { className: 'rssnews_quotaBody' }, v.summary) : null,
     h('div', { className: 'rssnews_quotaMeta' },
-      '置信度 ' + v.confidence + (v.official ? ' · 官方来源' : ' · 非官方来源')
-      + (Array.isArray(quota.evidence) && quota.evidence.length ? ' · 依据 ' + quota.evidence.length + ' 条' : '')
-      + (quota.checkedAt ? ' · 检查于 ' + fmtClock(quota.checkedAt) : '')
-    )
+      [quota.mode === 'search-fallback' ? '检索兜底' : (quota.mode ? '独立 Agent' : ''),
+        quota.previouslyReportedOn ? quota.previouslyReportedOn + ' 已收录' : '',
+        evidence.length ? '依据 ' + evidence.length + ' 条' : '',
+        quota.checkedAt ? '检查于 ' + fmtClock(quota.checkedAt) : ''].filter(Boolean).join(' · ')
+    ),
+    leads.length ? h('span', { className: 'rssnews_quotaMeta' }, '待核实的线索') : null,
+    ...evidence.map((entry) => h('a', {
+      key: entry.url, href: entry.url, target: '_blank', rel: 'noopener noreferrer',
+    }, entry.note || entry.url)),
+    ...leads.map((entry) => h('div', { key: entry.url },
+      h('a', { href: entry.url, target: '_blank', rel: 'noopener noreferrer' }, entry.title || entry.url),
+      entry.snippet ? h('div', { className: 'rssnews_quotaMeta' }, '原文摘录　' + String(entry.snippet).slice(0, 160)) : null
+    ))
   )
 }
 
@@ -2097,14 +2112,14 @@ function SourceRow(props) {
               ),
               h(Field, {
                 label: '检索词（每行一条，最多 8 条）',
-                hint: '用宿主自带的 web 搜索，跟随简报的模型与推理档；结果只进简报顶部，不影响新闻条目。',
+                hint: '独立 Agent 使用简报的主模型搜索新预告，可以根据线索继续检索。核查结果显示在简报顶部。',
               },
                 h('textarea', {
                   className: 'rssnews_set_textarea',
                   value: (((draft.quotaWatch && draft.quotaWatch.queries) || []).join('\n')),
                   onChange: (e) => patch({
                     quotaWatch: Object.assign({}, draft.quotaWatch || {}, {
-                      queries: e.target.value.split('\n').map((line) => line.trim()).filter(Boolean),
+                      queries: e.target.value.split('\n'),
                     }),
                   }),
                 }),
