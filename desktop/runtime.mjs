@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.17.2';
+export const CODE_VERSION = '0.18.0';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -1681,6 +1681,8 @@ export function buildQuotaPrompt(topic, sources, today) {
     '严格规则：',
     '- 只依据下面给出的检索结果判断；没有可靠信息就回答「没有」，不要根据常识推测；',
     '- 官方 = OpenAI 官方渠道（openai.com、help.openai.com、官方公告、官方社媒账号）；',
+    '- Tibo（Codex 团队负责公布重置的人）在 X 上发布的消息属于官方口径；如果下面的来源是**别人转发他**，',
+    '  请当作「转述的官方消息」，official 仍记为 false，但在 summary 里说明「转述自 Tibo」；',
     '- 第三方转述、二手讨论、传闻：只能作为「社区消息」，且必须标明不是官方；',
     '- 每条结论都要带上它来自哪个链接。',
     '',
@@ -1689,7 +1691,12 @@ export function buildQuotaPrompt(topic, sources, today) {
     ' "official": true|false, "confidence": "high|medium|low", "summary": "两句中文结论",',
     ' "evidence": [{"url": "...", "note": "这条支撑了什么"}]}',
   ].join('\n');
-  const lines = [`今天是 ${today}。`, '', '【检索结果】'];
+  const lines = [
+    `今天是 ${today}。`,
+    '提醒：Tibo 是 Codex 团队里公布重置的人，他的原话在 X 上；若下面的来源是别人转发他，请注明「转述自 Tibo」。',
+    '',
+    '【检索结果】',
+  ];
   sources.forEach((source, index) => {
     lines.push(`${index + 1}. ${oneLine(source.title || source.url)}`);
     lines.push(`   链接：${source.url}`);
@@ -1697,6 +1704,22 @@ export function buildQuotaPrompt(topic, sources, today) {
     if (source.snippet) lines.push(`   摘要：${truncate(oneLine(source.snippet), 200)}`);
   });
   return { system, prompt: lines.join('\n') };
+}
+
+/** 结果是否落在白名单域名内（子域自动匹配）。白名单为空表示不过滤。 */
+export function isAllowedDomain(url, domains) {
+  const list = Array.isArray(domains) ? domains.filter(Boolean) : [];
+  if (list.length === 0) return true;
+  let host = '';
+  try {
+    host = new URL(String(url)).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return list.some((domain) => {
+    const d = String(domain).toLowerCase().replace(/^www\./, '');
+    return host === d || host.endsWith('.' + d);
+  });
 }
 
 /** 解析判读结果；字段缺失一律按「没有」处理，不猜。 */
@@ -2399,12 +2422,33 @@ export function defaultConfig() {
     quotaWatch: {
       enabled: true,
       topic: 'OpenAI Codex 额度重置',
+      // 只用 site: 限定到「官方 + 社区」，避免搜索引擎返回百科/下载页这类无关结果
       queries: [
-        'OpenAI Codex 重置额度 官方',
-        'OpenAI Codex 用量 重置卡',
-        'site:help.openai.com Codex usage limit reset',
-        'OpenAI Codex reset limit announcement',
+        'site:help.openai.com codex usage limit reset',
+        'site:openai.com codex reset',
+        'site:community.openai.com codex usage limit reset',
+        'site:x.com/OpenAI codex reset',
+        'site:reddit.com codex usage limit reset',
       ],
+      // 白名单：不在这些域名下的结果直接丢弃（子域自动匹配）
+      domains: [
+        'openai.com',
+        'help.openai.com',
+        'community.openai.com',
+        'chatgpt.com',
+        'x.com',
+        'twitter.com',
+        'reddit.com',
+      ],
+      // 人物追踪：Tibo 是 Codex 团队里负责公布重置的人，消息先出现在 X，
+      // 但大量网站/用户会转发。这类查询放开域名，代价是要求正文提到他本人。
+      openQueries: [
+        'Tibo Codex 重置',
+        'Tibo Codex reset limit',
+        'Tibo Sottiaux Codex 额度',
+        '"Tibo" codex usage limit reset',
+      ],
+      openRequire: ['tibo'],
       maxResults: 6,
       maxAgeDays: 3,
     },
@@ -2468,6 +2512,13 @@ export function coerceConfig(raw) {
     config.fastEffort = raw.fastEffort.trim().toLowerCase();
   }
   if (isPlainObject(raw.quotaWatch)) {
+    const listOf = (value, limit = 8) => (Array.isArray(value)
+      ? value.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim().slice(0, 200)).slice(0, limit)
+      : null);
+    const openQueries = listOf(raw.quotaWatch.openQueries);
+    const domains = listOf(raw.quotaWatch.domains, 20);
+    const openRequire = listOf(raw.quotaWatch.openRequire, 5);
+
     const qw = { ...config.quotaWatch };
     if (typeof raw.quotaWatch.enabled === 'boolean') qw.enabled = raw.quotaWatch.enabled;
     if (typeof raw.quotaWatch.topic === 'string' && raw.quotaWatch.topic.trim()) qw.topic = raw.quotaWatch.topic.trim().slice(0, 80);
@@ -2478,6 +2529,9 @@ export function coerceConfig(raw) {
         .slice(0, 8);
       if (queries.length) qw.queries = queries;
     }
+    if (openQueries) qw.openQueries = openQueries;
+    if (domains) qw.domains = domains.map((d) => d.toLowerCase());
+    if (openRequire) qw.openRequire = openRequire.map((d) => d.toLowerCase());
     if (Number.isInteger(raw.quotaWatch.maxResults)) qw.maxResults = clamp(raw.quotaWatch.maxResults, 1, 20);
     if (Number.isInteger(raw.quotaWatch.maxAgeDays)) qw.maxAgeDays = clamp(raw.quotaWatch.maxAgeDays, 0, 30);
     config.quotaWatch = qw;
@@ -2647,6 +2701,13 @@ export function applyConfigPatch(base, patch) {
         .map((q) => q.trim().slice(0, 200));
       if (queries.length === 0) throw new ConfigError('quotaWatch.queries 至少保留一条查询');
       next.queries = queries.slice(0, 8);
+    }
+    for (const key of ['openQueries', 'openRequire', 'domains']) {
+      if (!(key in value)) continue;
+      if (!Array.isArray(value[key])) throw new ConfigError(`quotaWatch.${key} 必须是数组`);
+      next[key] = value[key]
+        .filter((v) => typeof v === 'string' && v.trim())
+        .map((v) => v.trim().toLowerCase());
     }
     if ('maxResults' in value) next.maxResults = requireInteger(value.maxResults, 'quotaWatch.maxResults', 1, 20);
     if ('maxAgeDays' in value) next.maxAgeDays = requireInteger(value.maxAgeDays, 'quotaWatch.maxAgeDays', 0, 30);
@@ -3763,7 +3824,12 @@ export function createRuntime(options = {}) {
       return null;
     }
     const queries = Array.isArray(watch.queries) && watch.queries.length ? watch.queries : [];
-    if (queries.length === 0) return null;
+    const openQueries = Array.isArray(watch.openQueries) ? watch.openQueries : [];
+    if (queries.length === 0 && openQueries.length === 0) return null;
+    const domains = Array.isArray(watch.domains) ? watch.domains : [];
+    const openRequire = (Array.isArray(watch.openRequire) && watch.openRequire.length
+      ? watch.openRequire
+      : ['tibo']).map((word) => String(word).toLowerCase());
 
     const maxResults = Number.isInteger(watch.maxResults) ? watch.maxResults : 6;
     const seen = new Map();
@@ -3774,29 +3840,53 @@ export function createRuntime(options = {}) {
         title: source.title || '',
         snippet: source.snippet || source.summary || '',
         publishedAt: source.publishedAt || '',
+        ...(source.repost ? { repost: true } : {}),
       });
     };
 
     // 同一个致命错误（余额不足、provider 不可用）不必为每条查询重复记一遍
     let firstError = null;
     let failedQueries = 0;
-    for (const query of queries) {
+    let dropped = 0;
+    const runQuery = async (query, { whitelist, requireWords }) => {
       try {
         const result = await web.search({ query, maxResults, llmProvider: route?.provider });
-        for (const source of result?.sources || []) add(source);
+        for (const source of result?.sources || []) {
+          if (!source?.url) continue;
+          if (whitelist && !isAllowedDomain(source.url, domains)) {
+            dropped += 1;
+            continue;
+          }
+          if (requireWords) {
+            const haystack = `${source.title || ''} ${source.snippet || ''} ${source.summary || ''}`.toLowerCase();
+            if (!requireWords.some((word) => haystack.includes(word))) {
+              dropped += 1;
+              continue;
+            }
+            add({ ...source, repost: true });
+            continue;
+          }
+          add(source);
+        }
       } catch (error) {
         failedQueries += 1;
         if (!firstError) firstError = messageOf(error);
       }
-    }
+    };
+    const allQueries = [...queries, ...openQueries];
+    for (const query of queries) await runQuery(query, { whitelist: domains.length > 0, requireWords: null });
+    for (const query of openQueries) await runQuery(query, { whitelist: false, requireWords: openRequire });
     if (failedQueries > 0) {
-      errors.push(`额度监控：宿主搜索失败（${failedQueries}/${queries.length} 条查询），已改用 Google News 检索兜底：${truncate(firstError, 160)}`);
+      errors.push(`额度监控：宿主搜索失败（${failedQueries}/${allQueries.length} 条查询），已改用 Google News 检索兜底：${truncate(firstError, 160)}`);
+    }
+    if (dropped > 0) {
+      errors.push(`额度监控：丢弃了 ${dropped} 条不在白名单内或没提到目标人物的结果`);
     }
 
     let sources = [...seen.values()].slice(0, Math.max(maxResults * 2, 8));
     if (sources.length === 0) {
       try {
-        const fallback = await searchViaGoogleNews(queries, maxResults, config);
+        const fallback = await searchViaGoogleNews(allQueries, maxResults, config);
         for (const source of fallback) add(source);
         sources = [...seen.values()].slice(0, Math.max(maxResults * 2, 8));
         if (sources.length > 0) errors.push(`额度监控：已用 Google News 兜底拿到 ${sources.length} 条结果`);

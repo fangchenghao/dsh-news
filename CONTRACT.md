@@ -758,3 +758,38 @@ The web request used endpoint "https://api.deepseek.com/v1/tools/search"
 顺带说明日志里另外两行不是问题：
 - `一批 8 条被截断，拆成 4+4 重试` 是自愈过程，最终 80 条全部判完；
 - `2 条摘要生成时没有抓到正文` 是站点反爬（正文抓不到），摘要仍按标题+源摘要生成。
+
+## 35. 检索来源收窄：官方 + 社区 + 人物追踪（0.18.0）
+
+用户指出两点：① 之前的开放搜索命中的是百科/下载页等无关结果；② 重置消息通常由 **Tibo** 在 X 上公布，
+X 我们读不了，但会有大量网站/用户转发。
+
+改成两组检索：
+
+**A. 白名单组**（`queries` + `domains`）
+
+```
+site:help.openai.com codex usage limit reset
+site:openai.com codex reset
+site:community.openai.com codex usage limit reset
+site:x.com/OpenAI codex reset
+site:reddit.com codex usage limit reset
+```
+
+结果必须落在 `domains` 内（子域自动匹配）：openai.com / help.openai.com / community.openai.com /
+chatgpt.com / x.com / twitter.com / reddit.com。`isAllowedDomain()` 用 `hostname === d || endsWith('.'+d)`，
+所以 `notopenai.com.evil` 这类不会误放行。
+
+**B. 人物追踪组**（`openQueries` + `openRequire`）
+
+```
+Tibo Codex 重置 / Tibo Codex reset limit / Tibo Sottiaux Codex 额度 / "Tibo" codex usage limit reset
+```
+
+这一组**放开域名**（转发可能出现在任何站点），但要求标题或摘要里出现 `tibo`，否则丢弃。命中的条目带
+`repost: true` 标记。
+
+判读 prompt 增加口径：Tibo 在 X 上的发布视为官方口径；别人转发他的内容按「转述的官方消息」处理，
+`official` 仍记 false，但 summary 里要注明「转述自 Tibo」。
+
+日志会记录两类丢弃数量，便于判断是「确实没消息」还是「查询写坏了」。

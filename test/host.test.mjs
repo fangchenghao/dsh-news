@@ -1234,7 +1234,7 @@ test('额度监控：判读被截断时减少来源重试，重试预算仍是 2
     }
     return baseStream(request);
   };
-  const web = { search: async () => ({ sources: Array.from({ length: 8 }, (_, i) => ({ url: 'https://x/' + i, title: 't' + i })), truncated: false }) };
+  const web = { search: async () => ({ sources: Array.from({ length: 8 }, (_, i) => ({ url: 'https://help.openai.com/' + i, title: 't' + i })), truncated: false }) };
   const source = smallConfig().sources[0];
   const { runtime } = await makeRuntime(t, {
     services: { llm, web },
@@ -1246,6 +1246,53 @@ test('额度监控：判读被截断时减少来源重试，重试预算仍是 2
   assert.equal(quotaCalls, 2, '应当重试一次');
   assert.ok(tokens.every((t) => t === 2_400), '重试不降低输出预算');
   assert.equal(result.digest.quota.verdict.announced, true);
+});
+
+test('额度监控：白名单外的结果被丢弃，人物查询只留提到 Tibo 的转发', async (t) => {
+  const seenPrompts = [];
+  const llm = makeLlm({
+    filter: (prompt) => {
+      if (String(prompt).includes('重置')) {
+        seenPrompts.push(String(prompt));
+        return JSON.stringify({ announced: true, resetAt: '', resetCards: true, official: false, confidence: 'medium', summary: '转述自 Tibo：发了一张重置卡', evidence: [] });
+      }
+      return filterJson(prompt, () => true);
+    },
+  });
+  const web = {
+    search: async ({ query }) => {
+      if (query.includes('Tibo')) {
+        return {
+          sources: [
+            { url: 'https://someblog.example/post', title: 'Tibo just announced a Codex reset card', snippet: '截图显示 Tibo 说重置' },
+            { url: 'https://otherblog.example/x', title: '无关新闻', snippet: '和额度无关' },
+          ],
+          truncated: false,
+        };
+      }
+      return {
+        sources: [
+          { url: 'https://baike.baidu.com/openai', title: 'OpenAI_百度百科' },
+          { url: 'https://help.openai.com/reset', title: 'Codex reset policy' },
+        ],
+        truncated: false,
+      };
+    },
+  };
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, {
+    services: { llm, web },
+    execCurl: makeCurl({ [source.url]: makeFeed(2) }),
+    config: smallConfig({ sources: [source], maxItems: 2 }),
+  });
+  const result = await runtime.generate();
+  assert.equal(result.ok, true, result.error);
+  const urls = result.digest.quota.sources.map((s) => s.url);
+  assert.ok(!urls.some((u) => u.includes('baike.baidu.com')), '白名单外的百科页应被丢弃');
+  assert.ok(urls.includes('https://help.openai.com/reset'), '官方域名保留');
+  assert.ok(urls.includes('https://someblog.example/post'), '提到 Tibo 的转发即使不在白名单也保留');
+  assert.ok(!urls.includes('https://otherblog.example/x'), '没提到 Tibo 的站外结果丢弃');
+  assert.ok(seenPrompts.some((p) => /Tibo/.test(p)), '判读 prompt 要提到 Tibo 口径');
 });
 
 test('额度监控：关掉时不去检索，也没有 quota 字段', async (t) => {
