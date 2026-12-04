@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_ID = '@fffangchenghao/dsh-news';
 /** 代码版本：`/api/dsh-news/state` 会回传，用来判断宿主是否已加载新版。 */
-export const CODE_VERSION = '0.17.0';
+export const CODE_VERSION = '0.17.1';
 export const SECTION_NAME = 'plugin:dsh-news-digest';
 export const SECTION_ORDER = 160;
 
@@ -3709,6 +3709,51 @@ export function createRuntime(options = {}) {
    * 「额度/重置」监控：独立于新闻聚合的一组检索 + 一次判读。
    * 跟随主模型与主推理档（用户明确要求不单独配），失败不影响简报本身。
    */
+  /**
+   * 兜底检索：宿主 web 服务不可用（例如 provider 余额不足）时，
+   * 直接用 Google News 的 RSS 搜索拿结果——和简报抓取走同一套 curl/代理逻辑。
+   */
+  async function searchViaGoogleNews(queries, maxResults, config) {
+    const out = [];
+    const seen = new Set();
+    const proxyMode = parseProxyMode(config?.proxy);
+    const channels = [];
+    if (proxyMode.mode === 'direct') channels.push('');
+    else if (proxyMode.mode === 'proxy') channels.push(proxyMode.url);
+    else {
+      channels.push('');
+      const detected = await detectProxy().catch(() => '');
+      if (detected) channels.push(detected);
+    }
+    for (const query of queries) {
+      const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans`;
+      let text = '';
+      for (const proxy of channels) {
+        try {
+          const res = await execCurl(url, { proxy, timeoutMs: FETCH_TIMEOUT_MS });
+          if (res && res.ok === true && looksLikeFeed(String(res.body ?? ''))) {
+            text = String(res.body ?? '');
+            break;
+          }
+        } catch {
+          /* 换通道 */
+        }
+      }
+      if (!text) continue;
+      for (const item of parseFeed(text).slice(0, maxResults)) {
+        if (!item.url || seen.has(item.url)) continue;
+        seen.add(item.url);
+        out.push({
+          url: item.url,
+          title: item.title || '',
+          snippet: item.excerpt || '',
+          publishedAt: item.publishedAt || '',
+        });
+      }
+    }
+    return out;
+  }
+
   async function checkQuotaWatch(config, route, errors) {
     const watch = isPlainObject(config?.quotaWatch) ? config.quotaWatch : {};
     if (watch.enabled === false) return null;
@@ -3722,24 +3767,43 @@ export function createRuntime(options = {}) {
 
     const maxResults = Number.isInteger(watch.maxResults) ? watch.maxResults : 6;
     const seen = new Map();
+    const add = (source) => {
+      if (!source?.url || seen.has(source.url)) return;
+      seen.set(source.url, {
+        url: source.url,
+        title: source.title || '',
+        snippet: source.snippet || source.summary || '',
+        publishedAt: source.publishedAt || '',
+      });
+    };
+
+    // 同一个致命错误（余额不足、provider 不可用）不必为每条查询重复记一遍
+    let firstError = null;
+    let failedQueries = 0;
     for (const query of queries) {
       try {
         const result = await web.search({ query, maxResults, llmProvider: route?.provider });
-        for (const source of result?.sources || []) {
-          if (!source?.url || seen.has(source.url)) continue;
-          seen.set(source.url, {
-            url: source.url,
-            title: source.title || '',
-            snippet: source.snippet || source.summary || '',
-            publishedAt: source.publishedAt || '',
-          });
-        }
+        for (const source of result?.sources || []) add(source);
       } catch (error) {
-        errors.push(`额度监控检索失败（${truncate(query, 24)}）：${messageOf(error)}`);
+        failedQueries += 1;
+        if (!firstError) firstError = messageOf(error);
       }
     }
+    if (failedQueries > 0) {
+      errors.push(`额度监控：宿主搜索失败（${failedQueries}/${queries.length} 条查询），已改用 Google News 检索兜底：${truncate(firstError, 160)}`);
+    }
 
-    const sources = [...seen.values()].slice(0, Math.max(maxResults * 2, 8));
+    let sources = [...seen.values()].slice(0, Math.max(maxResults * 2, 8));
+    if (sources.length === 0) {
+      try {
+        const fallback = await searchViaGoogleNews(queries, maxResults, config);
+        for (const source of fallback) add(source);
+        sources = [...seen.values()].slice(0, Math.max(maxResults * 2, 8));
+        if (sources.length > 0) errors.push(`额度监控：已用 Google News 兜底拿到 ${sources.length} 条结果`);
+      } catch (error) {
+        errors.push(`额度监控：兜底检索也失败：${messageOf(error)}`);
+      }
+    }
     const base = {
       checkedAt: clock().toISOString(),
       topic: String(watch.topic ?? 'OpenAI Codex 额度重置'),

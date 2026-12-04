@@ -718,3 +718,28 @@ id，因为 URL 稳定）每天都会被重新推一次，投票自然跟着复�
 （有重置时高亮，并显示「有重置卡」徽标）。**不占用 25 条新闻名额**，失败只写进 `errors`，不影响简报。
 
 设置页可开关，并可编辑检索词。
+
+## 33. 额度监控的搜索通道：402 Insufficient Balance（0.17.1）
+
+日志：
+
+```
+额度监控检索失败（OpenAI Codex 重置额度 官方）：DeepSeek API error (HTTP 402): Insufficient Balance
+The web request used endpoint "https://api.deepseek.com/v1/tools/search"
+```
+
+**这不是插件的 bug**，是宿主的 `web` 服务选中的搜索 provider 没余额：
+
+- 插件调用的是宿主抽象的 `ctx.get('web').search()`，没有绑定任何一家；
+- 宿主的选择规则里，没有显式配置搜索 provider 时，**非 deepseek 路由一律用 `deepseek-search-api`**；
+  我们这个插件用的是 `gpugeek` 路由，于是搜索走了 DeepSeek 的 `/v1/tools/search`；
+- 那个 DeepSeek 账号余额不足 → 402。
+
+修法（插件侧，不要求用户改宿主配置）：
+
+1. **兜底检索**：宿主搜索全部失败或返回空时，改用 `news.google.com/rss/search?q=…`，复用简报自己的
+   curl + 代理逻辑与 `parseFeed`。也就是说搜索通道坏了，监控仍然能给结果；
+2. **错误去重**：4 条查询触发同一个 402 时不再刷 4 行，只记一条「N/M 条查询失败」+ 首个错误。
+
+宿主侧的正解仍然是配置一个可用的搜索 provider（例如已安装的 `@fffangchenghao/dsh-web-search`），
+或给 `web-deepseek-api` 充值；插件侧只保证「不因为它挂掉就没有结果」。

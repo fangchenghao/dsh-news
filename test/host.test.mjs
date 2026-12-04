@@ -1178,6 +1178,40 @@ test('额度监控：检索 + 判读，结果写进 digest.quota', async (t) => 
   assert.match(result.digest.markdown, /额度重置/);
 });
 
+test('额度监控：宿主搜索失败时走 Google News 兜底，且错误只记一次', async (t) => {
+  const llm = makeLlm({
+    filter: (prompt) => (prompt.includes('额度')
+      ? JSON.stringify({ announced: false, resetAt: '', resetCards: false, official: false, confidence: 'low', summary: '没有官方公告', evidence: [] })
+      : filterJson(prompt, () => true)),
+  });
+  const web = { search: async () => { throw new Error('DeepSeek API error (HTTP 402): Insufficient Balance'); } };
+  const googleNews = `<?xml version="1.0"?><rss version="2.0"><channel><title>g</title>
+    <item><title>Codex 额度重置公告</title><link>https://example.com/a</link><description>明天重置</description></item>
+  </channel></rss>`;
+  const source = smallConfig().sources[0];
+  const { runtime } = await makeRuntime(t, {
+    services: { llm, web },
+    execCurl: (() => {
+      const stub = async (url) => {
+        if (url === source.url) return { ok: true, status: 200, body: makeFeed(2), error: '' };
+        if (url.startsWith('https://news.google.com/rss/search')) {
+          return { ok: true, status: 200, body: googleNews, error: '' };
+        }
+        return { ok: false, status: 404, body: '', error: 'HTTP 404' };
+      };
+      return stub;
+    })(),
+    config: smallConfig({ sources: [source], maxItems: 2 }),
+  });
+  const result = await runtime.generate();
+  assert.equal(result.ok, true, result.error);
+  const lines = result.digest.errors.filter((line) => /额度监控/.test(line));
+  assert.equal(lines.filter((line) => /搜索失败/.test(line)).length, 1, '同一类错误只记一次');
+  assert.ok(lines.some((line) => /兜底/.test(line)));
+  assert.ok(result.digest.quota, '兜底成功后仍应产出监控结果');
+  assert.ok(result.digest.quota.sources.length >= 1);
+});
+
 test('额度监控：关掉时不去检索，也没有 quota 字段', async (t) => {
   let called = 0;
   const web = { search: async () => { called += 1; return { sources: [], truncated: false }; } };
